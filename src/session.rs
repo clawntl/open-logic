@@ -17,16 +17,6 @@ pub enum Mode {
     Trigger { ch: usize, kind: TriggerKind, after_s: f64, pre_s: f64 },
 }
 
-impl Mode {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Mode::Looping { .. } => "Looping",
-            Mode::Timer { .. } => "Timer",
-            Mode::Trigger { .. } => "Trigger",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Idle,

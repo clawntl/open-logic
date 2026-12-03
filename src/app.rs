@@ -1,28 +1,28 @@
-use crate::analyzers::{self, Analyzer, Display, Frame};
+mod pages;
+
 use crate::capture::{Capture, TriggerKind};
 use crate::devices::{self, Device, DeviceInfo};
 use crate::session::{Mode, Runner, State};
 use crate::{fileio, format, theme};
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Device,
-    Analyzers,
     Measurements,
     Notes,
     About,
 }
 
 impl Panel {
-    const ALL: [Panel; 5] = [Panel::Device, Panel::Analyzers, Panel::Measurements, Panel::Notes, Panel::About];
+    const ALL: [Panel; 4] = [Panel::Device, Panel::Measurements, Panel::Notes, Panel::About];
     fn title(self) -> &'static str {
         match self {
             Panel::Device => "Device Settings",
-            Panel::Analyzers => "Analyzers",
             Panel::Measurements => "Measurements",
             Panel::Notes => "Capture Notes",
             Panel::About => "About & Help",
@@ -30,15 +30,29 @@ impl Panel {
     }
 }
 
-struct AnalyzerSlot {
-    a: Box<dyn Analyzer>,
-    display: Display,
-    frames: Vec<Frame>,
-    decoded_gen: u64,
-    dirty: bool,
-    color: usize,
-    open: bool,
+/// Pages, picked in the header.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Capture,
+    Firmware,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Note {
+    Info,
+    Good,
+    Warn,
+    Bad,
+}
+
+/// What to do once the analyser is open.
+#[derive(Clone, Copy, PartialEq)]
+enum Opening {
+    Capture,
+    Firmware,
+}
+
+type OpenResult = Result<Box<dyn Device>, String>;
 
 struct RangeMeas {
     a: f64,
@@ -49,11 +63,13 @@ struct RangeMeas {
 struct Screenshot {
     path: PathBuf,
     frames: u32,
+    started: std::time::Instant,
     requested: bool,
     done: Arc<AtomicBool>,
 }
 
 pub struct App {
+    ctx: egui::Context,
     device_list: Vec<DeviceInfo>,
     selected: Option<DeviceInfo>,
     device: Option<Box<dyn Device>>,
@@ -73,26 +89,25 @@ pub struct App {
     view_start: f64,
     view_span: f64,
     follow_live: bool,
-    analyzers: Vec<AnalyzerSlot>,
-    next_color: usize,
+    page: Page,
+    opening: Option<(Opening, DeviceInfo, Receiver<OpenResult>)>,
+    log: Vec<(Note, String)>,
     panel: Panel,
     sidebar_open: bool,
     markers: [Option<f64>; 2],
     placing_marker: Option<usize>,
     ranges: Vec<RangeMeas>,
     drag_range: Option<f64>,
-    table_filter: String,
-    show_terminal: bool,
     notes: String,
     toast: Option<(String, f64)>,
     screenshot: Option<Screenshot>,
-    last_decode_time: f64,
     file_path: Option<PathBuf>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        theme::apply(&cc.egui_ctx);
+        let arg = |n: &str| std::env::args().any(|a| a == n);
+        theme::apply(&cc.egui_ctx, if arg("--light") { false } else { arg("--dark") || theme::load_dark() });
         let device_list = devices::scan_all();
         let selected = device_list.iter().find(|d| d.driver != "demo").or(device_list.first()).cloned();
         // Start with a demo capture on screen, like opening a saved session.
@@ -102,7 +117,9 @@ impl App {
         for _ in 0..5 {
             cap.push_raw(&pat, 1);
         }
+        let autostart = arg("--start");
         let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
             device_list,
             selected,
             device: None,
@@ -122,36 +139,27 @@ impl App {
             view_start: 0.0,
             view_span: 400e-6,
             follow_live: false,
-            analyzers: Vec::new(),
-            next_color: 0,
-            panel: Panel::Analyzers,
+            page: if std::env::args().any(|a| a == "--firmware") { Page::Firmware } else { Page::Capture },
+            opening: None,
+            log: Vec::new(),
+            panel: Panel::Device,
             sidebar_open: true,
             markers: [None, None],
             placing_marker: None,
             ranges: Vec::new(),
             drag_range: None,
-            table_filter: String::new(),
-            show_terminal: false,
             notes: String::new(),
             toast: None,
-            screenshot: screenshot.map(|path| Screenshot { path, frames: 0, requested: false, done: Arc::new(AtomicBool::new(false)) }),
-            last_decode_time: 0.0,
+            screenshot: screenshot.map(|path| Screenshot { path, frames: 0, started: std::time::Instant::now(), requested: false, done: Arc::new(AtomicBool::new(false)) }),
             file_path: None,
         };
-        let mut serial = analyzers::Serial::new();
-        serial.baud = 1_000_000;
-        app.add_analyzer(Box::new(serial), Display::Ascii);
-        app.add_analyzer(analyzers::create("I2C", 8), Display::Hex);
-        app.add_analyzer(analyzers::create("SPI", 8), Display::Hex);
         for (i, n) in ["UART TX", "I2C SCL", "I2C SDA", "SPI CLK", "SPI MOSI", "SPI MISO", "SPI CS", "PWM"].iter().enumerate() {
             app.names[i] = n.to_string();
         }
+        if autostart {
+            app.start_capture();
+        }
         app
-    }
-
-    fn add_analyzer(&mut self, a: Box<dyn Analyzer>, display: Display) {
-        self.analyzers.push(AnalyzerSlot { a, display, frames: Vec::new(), decoded_gen: 0, dirty: true, color: self.next_color, open: false });
-        self.next_color += 1;
     }
 
     fn mode(&self) -> Mode {
@@ -176,25 +184,8 @@ impl App {
             return;
         };
         if self.device.as_ref().map(|d| d.info() != &info).unwrap_or(true) {
-            self.device = None;
-            let Some(driver) = devices::find_driver(info.driver) else { return };
-            match driver.open(&info) {
-                Ok(d) => {
-                    self.rates = d.sample_rates();
-                    let n = d.channel_count();
-                    while self.names.len() < n {
-                        self.names.push(format!("Channel {}", self.names.len()));
-                        self.hidden.push(false);
-                    }
-                    self.device = Some(d);
-                }
-                Err(e) => {
-                    self.device_error = Some(e);
-                    self.panel = Panel::Device;
-                    self.sidebar_open = true;
-                    return;
-                }
-            }
+            self.open_device(info, Opening::Capture, false);
+            return;
         }
         if !self.rates.contains(&self.rate) {
             self.rate = self.rates[0];
@@ -206,21 +197,98 @@ impl App {
                 self.follow_live = true;
                 self.markers = [None, None];
                 self.ranges.clear();
-                for a in &mut self.analyzers {
-                    a.frames.clear();
-                    a.dirty = true;
-                }
             }
             Err((e, dev)) => {
-                self.device = Some(dev);
-                self.device_error = Some(e);
+                // Open it again next time: it may have been unplugged or reset.
+                drop(dev);
+                self.fail(e);
             }
+        }
+    }
+
+    fn fail(&mut self, e: String) {
+        self.log.push((Note::Bad, e.clone()));
+        self.device_error = Some(e);
+        self.panel = Panel::Device;
+        self.sidebar_open = true;
+    }
+
+    /// Open the analyser on a thread: loading the firmware takes a second or so.
+    fn open_device(&mut self, info: DeviceInfo, then: Opening, reload: bool) {
+        if self.opening.is_some() || self.runner.is_running() {
+            return;
+        }
+        let Some(driver) = devices::find_driver(info.driver) else { return };
+        self.device = None;
+        self.device_error = None;
+        self.log.push((Note::Info, if reload { "Loading the firmware…".into() } else { format!("Opening {}…", info.name) }));
+        let (tx, rx) = channel();
+        let (ctx, i) = (self.ctx.clone(), info.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(if reload { driver.reload(&i) } else { driver.open(&i) });
+            ctx.request_repaint();
+        });
+        self.opening = Some((then, info, rx));
+    }
+
+    fn poll_opening(&mut self) {
+        let Some((then, info, rx)) = &self.opening else { return };
+        let (then, same) = (*then, self.selected.as_ref() == Some(info));
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Opening the analyser failed".into()),
+        };
+        self.opening = None;
+        match result {
+            Ok(_) if !same => {} // another device was picked meanwhile
+            Ok(d) => {
+                self.rates = d.sample_rates();
+                while self.names.len() < d.channel_count() {
+                    self.names.push(format!("Channel {}", self.names.len()));
+                    self.hidden.push(false);
+                }
+                let what: Vec<String> = d.details().iter().map(|(k, v)| format!("{k} {v}")).collect();
+                self.log.push((Note::Good, format!("{} is ready. {}", d.info().name, what.join(" · "))));
+                self.device = Some(d);
+                if then == Opening::Capture {
+                    self.start_capture();
+                }
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn rescan(&mut self) {
+        self.device_list = devices::scan_all();
+        let gone = self.selected.as_ref().is_some_and(|s| !self.device_list.contains(s));
+        let real = self.device_list.iter().find(|d| d.driver != "demo").cloned();
+        if gone || (self.selected.as_ref().is_some_and(|s| s.driver == "demo") && real.is_some()) {
+            if gone {
+                self.device = None;
+            }
+            self.selected = real.or(self.device_list.first().cloned());
+        }
+    }
+
+    /// The capture ended: keep the device open, unless it failed (the next start reopens it).
+    fn take_back(&mut self, d: Box<dyn Device>) {
+        let failed = match &self.runner.shared.lock().unwrap().state {
+            State::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
+        match failed {
+            Some(e) => {
+                drop(d);
+                self.fail(e);
+            }
+            None => self.device = Some(d),
         }
     }
 
     fn stop_capture(&mut self) {
         if let Some(d) = self.runner.stop() {
-            self.device = Some(d);
+            self.take_back(d);
         }
         self.follow_live = false;
         self.zoom_fit();
@@ -250,51 +318,52 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(d) = self.runner.poll_finished() {
-            self.device = Some(d);
+            self.take_back(d);
             self.follow_live = false;
             self.zoom_fit();
         }
         if self.runner.is_running() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
-        self.decode_if_needed(&ctx);
-        self.shortcuts(&ctx);
+        self.poll_opening();
+        if self.opening.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.page == Page::Capture {
+            self.shortcuts(&ctx);
+        }
+        self.header(ui);
+        if self.page == Page::Firmware {
+            self.firmware_page(ui);
+            self.show_toast(&ctx);
+            self.handle_screenshot(&ctx);
+            return;
+        }
 
         egui::Panel::top("toolbar")
             .exact_size(theme::TOOLBAR_H)
-            .frame(egui::Frame::new().fill(theme::HOVER_BG).stroke(Stroke::new(1.0, theme::BORDER20)))
+            .frame(egui::Frame::new().fill(theme::HOVER_BG()).stroke(Stroke::new(1.0, theme::BORDER20())))
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("bottombar")
             .exact_size(theme::BOTTOM_BAR_H)
-            .frame(egui::Frame::new().fill(theme::HOVER_BG).stroke(Stroke::new(1.0, theme::BORDER20)))
+            .frame(egui::Frame::new().fill(theme::HOVER_BG()).stroke(Stroke::new(1.0, theme::BORDER20())))
             .show(ui, |ui| self.bottom_bar(ui));
         egui::Panel::right("tabs")
             .exact_size(theme::SIDEBAR_TABS_W)
             .resizable(false)
-            .frame(egui::Frame::new().fill(theme::HOVER_BG).stroke(Stroke::new(1.0, theme::BORDER20)))
+            .frame(egui::Frame::new().fill(theme::HOVER_BG()).stroke(Stroke::new(1.0, theme::BORDER20())))
             .show(ui, |ui| self.tab_strip(ui));
         if self.sidebar_open {
             egui::Panel::right("sidebar")
                 .default_size(360.0)
                 .min_size(theme::SIDEBAR_MIN_W)
                 .resizable(true)
-                .frame(egui::Frame::new().fill(theme::BG10).inner_margin(12).stroke(Stroke::new(1.0, theme::BORDER20)))
+                .frame(egui::Frame::new().fill(theme::BG10()).inner_margin(12).stroke(Stroke::new(1.0, theme::BORDER20())))
                 .show(ui, |ui| self.sidebar(ui));
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.graph(ui));
 
-        if let Some((msg, until)) = self.toast.clone() {
-            if ctx.input(|i| i.time) < until {
-                egui::Area::new(egui::Id::new("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -60.0)).show(&ctx, |ui| {
-                    egui::Frame::new().fill(theme::BG30).corner_radius(6).inner_margin(10).stroke(Stroke::new(1.0, theme::BORDER20)).show(ui, |ui| {
-                        ui.label(msg);
-                    });
-                });
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            } else {
-                self.toast = None;
-            }
-        }
+        self.show_toast(&ctx);
         self.handle_screenshot(&ctx);
     }
 
@@ -304,6 +373,21 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        if let Some((msg, until)) = self.toast.clone() {
+            if ctx.input(|i| i.time) < until {
+                egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -60.0)).show(ctx, |ui| {
+                    egui::Frame::new().fill(theme::BG30()).corner_radius(6).inner_margin(10).stroke(Stroke::new(1.0, theme::BORDER20())).show(ui, |ui| {
+                        ui.label(msg);
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                self.toast = None;
+            }
+        }
+    }
+
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
         let Some(s) = &mut self.screenshot else { return };
         ctx.request_repaint();
@@ -312,7 +396,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if s.frames >= 120 && !s.requested {
+        if s.frames >= 120 && s.started.elapsed().as_secs_f64() > 4.0 && !s.requested {
             s.requested = true;
             let path = s.path.clone();
             let done = s.done.clone();
@@ -333,7 +417,7 @@ impl App {
                 done.store(true, Ordering::Relaxed);
             })));
         }
-        if s.frames > 900 {
+        if s.started.elapsed().as_secs() > 15 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -358,23 +442,6 @@ impl App {
         }
     }
 
-    fn decode_if_needed(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        let running = self.runner.is_running();
-        let shared = self.runner.shared.clone();
-        let g = shared.lock().unwrap();
-        for a in &mut self.analyzers {
-            let stale = a.decoded_gen != g.generation;
-            if a.dirty || (stale && (!running || now - self.last_decode_time > 0.5)) {
-                a.frames = a.a.decode(&g.capture, a.display);
-                a.frames.sort_by_key(|f| (f.channel, f.start));
-                a.decoded_gen = g.generation;
-                a.dirty = false;
-                self.last_decode_time = now;
-            }
-        }
-    }
-
     // ------------------------------------------------------------ toolbar
 
     fn toolbar(&mut self, ui: &mut Ui) {
@@ -385,24 +452,25 @@ impl App {
             let running = self.runner.is_running();
             let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
             let fill = match (running, resp.hovered()) {
-                (true, _) => theme::STOP,
-                (false, true) => theme::PRIMARY_HOVER,
-                (false, false) => theme::PRIMARY,
+                (true, _) => theme::STOP(),
+                (false, true) => theme::PRIMARY_HOVER(),
+                (false, false) => theme::PRIMARY(),
             };
             ui.painter().circle_filled(rect.center(), 12.0, fill);
             if running {
-                ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(9.0, 9.0)), 1, theme::TEXT0);
+                ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(9.0, 9.0)), 1, Color32::WHITE);
             } else {
                 let c = rect.center();
                 ui.painter().add(egui::Shape::convex_polygon(
                     vec![pos2(c.x - 3.5, c.y - 6.0), pos2(c.x + 6.0, c.y), pos2(c.x - 3.5, c.y + 6.0)],
-                    theme::TEXT0,
+                    Color32::WHITE,
                     Stroke::NONE,
                 ));
             }
+            let opening = self.opening.is_some();
             let is_demo = self.selected.as_ref().is_some_and(|d| d.driver == "demo");
-            let resp = resp.on_hover_text(if running { "Stop (Space)" } else if is_demo { "Start Demo (Space)" } else { "Start (Space)" });
-            if resp.clicked() {
+            let resp = resp.on_hover_text(if opening { "Opening the analyser…" } else if running { "Stop (Space)" } else if is_demo { "Start Demo (Space)" } else { "Start (Space)" });
+            if resp.clicked() && !opening {
                 if running {
                     self.stop_capture();
                 } else {
@@ -411,7 +479,7 @@ impl App {
             }
             let dev_name = self.selected.as_ref().map(|d| d.name.clone()).unwrap_or("No device".into());
             let summary = format!("{}  ·  {}  ·  {}", dev_name, format::rate(self.rate), self.mode_summary());
-            if ui.add(egui::Label::new(egui::RichText::new(summary).color(theme::TEXT10)).sense(Sense::click())).on_hover_text("Device settings").clicked() {
+            if ui.add(egui::Label::new(egui::RichText::new(summary).color(theme::TEXT10())).sense(Sense::click())).on_hover_text("Device settings").clicked() {
                 self.panel = Panel::Device;
                 self.sidebar_open = true;
             }
@@ -447,9 +515,6 @@ impl App {
                         self.names = f.names;
                         self.notes = f.notes;
                         self.runner = Runner::new(f.capture);
-                        for a in &mut self.analyzers {
-                            a.dirty = true;
-                        }
                         self.file_path = Some(p);
                         self.zoom_fit();
                     }
@@ -481,35 +546,10 @@ impl App {
                 self.toast(ui.ctx(), r.map(|_| "Exported".to_string()).unwrap_or_else(|e| e));
             }
         }
-        if ui.button("Export analyzer table (CSV)…").clicked() {
-            ui.close();
-            self.export_table(ui.ctx());
-        }
         ui.separator();
         if ui.button("Rescan devices").clicked() {
             ui.close();
-            self.device_list = devices::scan_all();
-        }
-    }
-
-    fn export_table(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("analyzers.csv").save_file() {
-            let rate = self.runner.shared.lock().unwrap().capture.sample_rate as f64;
-            let mut s = String::from("name,type,start_time,duration,value\n");
-            for a in &self.analyzers {
-                for f in &a.frames {
-                    s += &format!(
-                        "{},{},{:.9},{:.9},\"{}\"\n",
-                        a.a.kind(),
-                        f.kind,
-                        f.start as f64 / rate,
-                        (f.end - f.start) as f64 / rate,
-                        f.text.replace('"', "\"\"")
-                    );
-                }
-            }
-            let r = std::fs::write(&p, s).map_err(|e| e.to_string());
-            self.toast(ctx, r.map(|_| "Exported".to_string()).unwrap_or_else(|e| e));
+            self.rescan();
         }
     }
 
@@ -517,20 +557,20 @@ impl App {
         ui.horizontal_centered(|ui| {
             let name = self.file_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("Session 0".into());
             let (rect, _) = ui.allocate_exact_size(vec2(150.0, theme::BOTTOM_BAR_H), Sense::hover());
-            ui.painter().rect_filled(rect, 0, theme::BG10);
-            ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(2.0, theme::PRIMARY));
-            ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), theme::TEXT0);
+            ui.painter().rect_filled(rect, 0, theme::BG10());
+            ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(2.0, theme::PRIMARY()));
+            ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), theme::TEXT0());
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("+").color(theme::TEXT20)).on_hover_text("One session at a time in this version");
+            ui.label(egui::RichText::new("+").color(theme::TEXT20())).on_hover_text("One session at a time in this version");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 let g = self.runner.shared.lock().unwrap();
                 let (color, text) = match &g.state {
-                    State::Running { waiting_for_trigger: true } => (theme::WARNING, g.status.clone()),
-                    State::Running { .. } => (theme::POSITIVE, g.status.clone()),
-                    State::Failed(e) => (theme::NEGATIVE, e.clone()),
-                    State::Done => (theme::TEXT20, g.status.clone()),
-                    State::Idle => (theme::TEXT20, format!("{} of data", format::time(g.capture.duration_s()))),
+                    State::Running { waiting_for_trigger: true } => (theme::WARNING(), g.status.clone()),
+                    State::Running { .. } => (theme::POSITIVE(), g.status.clone()),
+                    State::Failed(e) => (theme::NEGATIVE(), e.clone()),
+                    State::Done => (theme::TEXT20(), g.status.clone()),
+                    State::Idle => (theme::TEXT20(), format!("{} of data", format::time(g.capture.duration_s()))),
                 };
                 ui.label(egui::RichText::new(text).color(color));
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
@@ -545,10 +585,10 @@ impl App {
             let (rect, resp) = ui.allocate_exact_size(vec2(theme::SIDEBAR_TABS_W, theme::SIDEBAR_TAB_H), Sense::click());
             let selected = self.sidebar_open && self.panel == p;
             if selected {
-                ui.painter().rect_filled(rect, 0, theme::BG30);
-                ui.painter().line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(2.0, theme::TEXT0));
+                ui.painter().rect_filled(rect, 0, theme::BG30());
+                ui.painter().line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(2.0, theme::TEXT0()));
             }
-            let col = if selected || resp.hovered() { theme::TEXT0 } else { theme::TEXT20 };
+            let col = if selected || resp.hovered() { theme::TEXT0() } else { theme::TEXT20() };
             draw_icon(ui.painter(), p, rect.center(), col);
             if resp.on_hover_text(p.title()).clicked() {
                 if selected {
@@ -564,11 +604,10 @@ impl App {
     // ------------------------------------------------------------ sidebar
 
     fn sidebar(&mut self, ui: &mut Ui) {
-        ui.label(egui::RichText::new(self.panel.title()).size(16.0).strong().color(theme::TEXT0));
+        ui.label(egui::RichText::new(self.panel.title()).size(16.0).strong().color(theme::TEXT0()));
         ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.panel {
             Panel::Device => self.device_panel(ui),
-            Panel::Analyzers => self.analyzers_panel(ui),
             Panel::Measurements => self.measurements_panel(ui),
             Panel::Notes => {
                 ui.add(egui::TextEdit::multiline(&mut self.notes).desired_rows(20).desired_width(f32::INFINITY).hint_text("Notes saved with the capture"));
@@ -577,39 +616,44 @@ impl App {
         });
     }
 
+    fn device_combo(&mut self, ui: &mut Ui) {
+        let sel = self.selected.as_ref().map(|d| d.name.clone()).unwrap_or("Select a device".into());
+        egui::ComboBox::from_id_salt("dev").width(200.0).selected_text(sel).show_ui(ui, |ui| {
+            for d in self.device_list.clone() {
+                let on = self.selected.as_ref() == Some(&d);
+                if ui.selectable_label(on, &d.name).on_hover_text(&d.detail).clicked() && !on {
+                    self.selected = Some(d);
+                    self.device = None;
+                    self.device_error = None;
+                }
+            }
+        });
+    }
+
     fn device_panel(&mut self, ui: &mut Ui) {
         let running = self.runner.is_running();
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal(|ui| {
-                let sel = self.selected.as_ref().map(|d| d.name.clone()).unwrap_or("Select a device".into());
-                egui::ComboBox::from_id_salt("dev").width(200.0).selected_text(sel).show_ui(ui, |ui| {
-                    for d in self.device_list.clone() {
-                        let on = self.selected.as_ref() == Some(&d);
-                        if ui.selectable_label(on, &d.name).on_hover_text(&d.detail).clicked() {
-                            self.selected = Some(d);
-                            self.device = None;
-                        }
-                    }
-                });
+                self.device_combo(ui);
                 if ui.button("Rescan").on_hover_text("Look for devices again").clicked() {
-                    self.device_list = devices::scan_all();
+                    self.rescan();
                 }
             });
             if let Some(d) = &self.selected {
-                ui.label(egui::RichText::new(&d.detail).small().color(theme::TEXT20));
+                ui.label(egui::RichText::new(&d.detail).small().color(theme::TEXT20()));
             }
             if let Some(e) = &self.device_error {
-                ui.colored_label(theme::NEGATIVE, e);
+                pages::banner(ui, e, Note::Bad);
             }
             ui.add_space(10.0);
-            ui.label(egui::RichText::new("Digital sample rate").color(theme::TEXT20));
+            ui.label(egui::RichText::new("Digital sample rate").color(theme::TEXT20()));
             egui::ComboBox::from_id_salt("rate").selected_text(format::rate(self.rate)).show_ui(ui, |ui| {
                 for r in self.rates.clone() {
                     ui.selectable_value(&mut self.rate, r, format::rate(r));
                 }
             });
             ui.add_space(10.0);
-            ui.label(egui::RichText::new("Capture mode").color(theme::TEXT20));
+            ui.label(egui::RichText::new("Capture mode").color(theme::TEXT20()));
             ui.horizontal(|ui| {
                 for (i, (name, tip)) in [
                     ("Looping", "Continuous recording that deletes old data as new data is recorded"),
@@ -661,7 +705,7 @@ impl App {
             }
         });
         ui.add_space(12.0);
-        ui.label(egui::RichText::new("Channels").color(theme::TEXT20));
+        ui.label(egui::RichText::new("Channels").color(theme::TEXT20()));
         for i in 0..self.names.len() {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
@@ -673,172 +717,10 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.names[i]).desired_width(160.0));
             });
         }
-        ui.add_space(12.0);
-        egui::CollapsingHeader::new("Firmware").default_open(false).show(ui, |ui| {
-            let fw = devices::fx2_firmware::build();
-            ui.label(format!(
-                "FX2 analysers run Open Logic's own open-source firmware ({} bytes), built into this app and loaded into the analyser each time it's opened. Nothing from the original software is used.",
-                fw.len()
-            ));
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("How it works").strong());
-            for line in [
-                "1. When the analyser is opened, the app holds its chip in reset, writes the firmware into its memory and lets it run.",
-                "2. The chip keeps its own USB identity, so the driver already installed keeps working.",
-                "3. Start sends one small command with the sampling timing. The chip's sampling engine then reads the 8 inputs on its own and streams one byte per sample to the computer.",
-                "4. Sample rate = 48 MHz ÷ a whole number (the same rule as the original), from 24 MS/s down to 25 kS/s.",
-                "5. Stop halts the sampling engine and empties its buffer.",
-            ] {
-                ui.label(egui::RichText::new(line).small().color(theme::TEXT20));
-            }
-            ui.label(egui::RichText::new("Full details: docs/FX2_FIRMWARE.md next to the app's source.").small().color(theme::TEXT30));
-            if ui.button("Save firmware image…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().set_file_name("open-logic-fx2.bin").save_file() {
-                    let r = std::fs::write(p, &fw).map_err(|e| e.to_string());
-                    self.toast(ui.ctx(), r.map(|_| "Saved".to_string()).unwrap_or_else(|e| e));
-                }
-            }
-        });
-    }
-
-    fn analyzers_panel(&mut self, ui: &mut Ui) {
-        let nch = self.names.len();
-        ui.menu_button("+ Add analyzer", |ui| {
-            for k in analyzers::KINDS {
-                if ui.button(*k).clicked() {
-                    self.add_analyzer(analyzers::create(k, nch), Display::Hex);
-                    if let Some(a) = self.analyzers.last_mut() {
-                        a.open = true;
-                    }
-                    ui.close();
-                }
-            }
-        });
-        ui.add_space(6.0);
-        let mut remove = None;
-        let names = self.names.clone();
-        for (idx, a) in self.analyzers.iter_mut().enumerate() {
-            egui::Frame::new().fill(theme::BG20).corner_radius(4).inner_margin(8).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(r, 2, theme::analyzer(a.color));
-                    let chans: Vec<String> = a.a.channels().iter().filter_map(|&c| names.get(c).cloned()).collect();
-                    ui.label(egui::RichText::new(a.a.kind()).strong().color(theme::TEXT0));
-                    ui.label(egui::RichText::new(chans.join(", ")).small().color(theme::TEXT20));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("x").on_hover_text("Remove").clicked() {
-                            remove = Some(idx);
-                        }
-                        if ui.small_button("Edit").on_hover_text("Settings").clicked() {
-                            a.open = !a.open;
-                        }
-                    });
-                });
-                if a.open {
-                    ui.separator();
-                    ui.push_id(idx, |ui| {
-                        if a.a.settings_ui(ui, &names) {
-                            a.dirty = true;
-                        }
-                        egui::ComboBox::from_label("Display").selected_text(a.display.label()).show_ui(ui, |ui| {
-                            for d in Display::ALL {
-                                if ui.selectable_value(&mut a.display, d, d.label()).changed() {
-                                    a.dirty = true;
-                                }
-                            }
-                        });
-                    });
-                }
-            });
-            ui.add_space(4.0);
-        }
-        if let Some(i) = remove {
-            self.analyzers.remove(i);
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.show_terminal, false, "Data table");
-            ui.selectable_value(&mut self.show_terminal, true, "Terminal");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Export").clicked() {
-                    self.export_table(ui.ctx());
-                }
-            });
-        });
-        let rate = self.runner.shared.lock().unwrap().capture.sample_rate as f64;
-        if self.show_terminal {
-            let mut text = String::new();
-            for a in &self.analyzers {
-                if a.a.kind() == "Async Serial" {
-                    for f in &a.frames {
-                        if let Some(v) = f.value {
-                            let c = char::from_u32(v).unwrap_or('?');
-                            if c == '\r' {
-                                continue;
-                            }
-                            text.push(if c == '\n' || (' '..='~').contains(&c) { c } else { '·' });
-                        }
-                        if text.len() > 200_000 {
-                            break;
-                        }
-                    }
-                }
-            }
-            egui::Frame::new().fill(theme::BG0).inner_margin(8).show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(if text.is_empty() { "No serial data".into() } else { text }).monospace()).wrap());
-            });
-            return;
-        }
-        ui.add(egui::TextEdit::singleline(&mut self.table_filter).hint_text("Search").desired_width(f32::INFINITY));
-        let filter = self.table_filter.to_lowercase();
-        let mut rows: Vec<(usize, &Frame)> = Vec::new();
-        for (i, a) in self.analyzers.iter().enumerate() {
-            for f in &a.frames {
-                if filter.is_empty() || f.text.to_lowercase().contains(&filter) {
-                    rows.push((i, f));
-                }
-            }
-        }
-        rows.sort_by_key(|r| r.1.start);
-        let mut jump = None;
-        let row_h = 18.0;
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.add_sized([86.0, row_h], egui::Label::new(egui::RichText::new("Time").color(theme::TEXT20)));
-            ui.add_sized([58.0, row_h], egui::Label::new(egui::RichText::new("Type").color(theme::TEXT20)));
-            ui.label(egui::RichText::new("Value").color(theme::TEXT20));
-        });
-        egui::ScrollArea::vertical().id_salt("table").max_height(360.0).show_rows(ui, row_h, rows.len(), |ui, range| {
-            for (ai, f) in &rows[range] {
-                let resp = ui
-                    .horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(4.0, 14.0), Sense::hover());
-                        ui.painter().rect_filled(r, 0, theme::analyzer(self.analyzers[*ai].color));
-                        ui.add_sized([86.0, row_h], egui::Label::new(egui::RichText::new(format::time(f.start as f64 / rate)).monospace().size(11.0)));
-                        ui.add_sized([58.0, row_h], egui::Label::new(egui::RichText::new(f.kind).size(11.0).color(theme::TEXT20)));
-                        ui.add(egui::Label::new(egui::RichText::new(&f.text).monospace().size(11.0).color(if f.error { theme::NEGATIVE } else { theme::TEXT10 })).truncate());
-                    })
-                    .response
-                    .interact(Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(resp.rect, 0, Color32::from_white_alpha(8));
-                }
-                if resp.clicked() {
-                    jump = Some((f.start + f.end) as f64 / 2.0 / rate);
-                }
-            }
-        });
-        if rows.is_empty() {
-            ui.label(egui::RichText::new("No decoded data. Add an analyzer, then capture.").color(theme::TEXT30));
-        }
-        if let Some(t) = jump {
-            self.view_start = t - self.view_span / 2.0;
-            self.follow_live = false;
-        }
     }
 
     fn measurements_panel(&mut self, ui: &mut Ui) {
-        ui.label(egui::RichText::new("Timing markers").color(theme::TEXT20));
+        ui.label(egui::RichText::new("Timing markers").color(theme::TEXT20()));
         ui.horizontal(|ui| {
             for (i, name) in ["A1", "A2"].iter().enumerate() {
                 if ui.button(format!("Place {name}")).clicked() {
@@ -857,25 +739,25 @@ impl App {
         }
         if let [Some(a), Some(b)] = self.markers {
             let d = (b - a).abs();
-            ui.label(egui::RichText::new(format!("|A2 − A1| = {}", format::time(d))).strong().color(theme::TEXT0));
+            ui.label(egui::RichText::new(format!("|A2 − A1| = {}", format::time(d))).strong().color(theme::TEXT0()));
             if d > 0.0 {
                 ui.label(format!("1 / Δt = {}", format::freq(1.0 / d)));
             }
         }
         ui.add_space(12.0);
-        ui.label(egui::RichText::new("Range measurements").color(theme::TEXT20));
-        ui.label(egui::RichText::new("Hold Shift and drag across the graph to measure a range.").small().color(theme::TEXT30));
+        ui.label(egui::RichText::new("Range measurements").color(theme::TEXT20()));
+        ui.label(egui::RichText::new("Hold Shift and drag across the graph to measure a range.").small().color(theme::TEXT30()));
         let shared = self.runner.shared.clone();
         let g = shared.lock().unwrap();
         let cap = &g.capture;
         let mut remove = None;
         for (ri, m) in self.ranges.iter().enumerate() {
             let (a, b) = (m.a.min(m.b), m.a.max(m.b));
-            egui::Frame::new().fill(theme::BG20).corner_radius(4).inner_margin(8).show(ui, |ui| {
+            egui::Frame::new().fill(theme::CARD()).stroke(Stroke::new(1.0, theme::CARD_STROKE())).corner_radius(8).inner_margin(10).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                     ui.painter().rect_filled(r, 2, theme::RANGE[m.color % 4]);
-                    ui.label(egui::RichText::new(format!("Δt = {}", format::time(b - a))).strong().color(theme::TEXT0));
+                    ui.label(egui::RichText::new(format!("Δt = {}", format::time(b - a))).strong().color(theme::TEXT0()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("x").clicked() {
                             remove = Some(ri);
@@ -903,7 +785,7 @@ impl App {
                         let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().rect_filled(r, 1, theme::channel(ch));
                         ui.label(egui::RichText::new(&self.names[ch]).size(11.0));
-                        ui.label(egui::RichText::new(s).size(11.0).color(theme::TEXT20));
+                        ui.label(egui::RichText::new(s).size(11.0).color(theme::TEXT20()));
                     });
                 }
             });
@@ -933,7 +815,7 @@ impl App {
     fn graph(&mut self, ui: &mut Ui) {
         let full = ui.max_rect();
         let painter = ui.painter_at(full);
-        painter.rect_filled(full, 0, theme::BG10);
+        painter.rect_filled(full, 0, theme::BG10());
         let shared = self.runner.shared.clone();
         let g = shared.lock().unwrap();
         let cap = &g.capture;
@@ -952,23 +834,19 @@ impl App {
 
         // Rows layout.
         let visible: Vec<usize> = (0..cap.num_channels()).filter(|&c| !self.hidden.get(c).copied().unwrap_or(false)).collect();
-        let has_bubbles = |ch: usize| self.analyzers.iter().any(|a| a.frames.iter().any(|f| f.channel == ch));
         let avail = full.height() - theme::RULER_H;
-        let bub_h = theme::BUBBLE_H + theme::BUBBLE_PAD * 2.0;
-        let extra: f32 = visible.iter().map(|&c| if has_bubbles(c) { bub_h } else { 0.0 }).sum();
-        let row_h = if visible.is_empty() { 0.0 } else { ((avail - extra) / visible.len() as f32).clamp(28.0, 90.0) };
+        let row_h = if visible.is_empty() { 0.0 } else { (avail / visible.len() as f32).clamp(28.0, 90.0) };
         let mut rows = Vec::new();
         let mut y = full.top() + theme::RULER_H;
         for &ch in &visible {
-            let bub = if has_bubbles(ch) { bub_h } else { 0.0 };
-            let r = Rect::from_min_max(pos2(full.left(), y), pos2(full.right(), y + row_h + bub));
-            rows.push((ch, r, bub));
-            y += row_h + bub;
+            let r = Rect::from_min_max(pos2(full.left(), y), pos2(full.right(), y + row_h));
+            rows.push((ch, r));
+            y += row_h;
         }
         let wave_rect = Rect::from_min_max(pos2(wave_left, full.top() + theme::RULER_H), full.right_bottom());
 
         // Interaction over the waveform area.
-        let resp = ui.interact(Rect::from_min_max(pos2(wave_left, full.top()), full.right_bottom()), ui.id().with("wave"), Sense::click_and_drag());
+        let resp = ui.interact(Rect::from_min_max(pos2(wave_left, full.top()), full.right_bottom()), ui.scope_id().with("wave"), Sense::click_and_drag());
         let hover = resp.hover_pos();
         if resp.hovered() {
             let (scroll, zoom_delta, shift) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
@@ -1038,58 +916,52 @@ impl App {
 
         // Ruler.
         let ruler = Rect::from_min_max(pos2(wave_left, full.top()), pos2(full.right(), full.top() + theme::RULER_H));
-        painter.rect_filled(Rect::from_min_max(full.left_top(), ruler.right_bottom()), 0, theme::BG20);
-        painter.hline(full.x_range(), ruler.bottom(), Stroke::new(1.0, theme::BORDER20));
+        painter.rect_filled(Rect::from_min_max(full.left_top(), ruler.right_bottom()), 0, theme::BG20());
+        painter.hline(full.x_range(), ruler.bottom(), Stroke::new(1.0, theme::BORDER20()));
         let step = format::nice_step(span / (wave_w as f64 / 110.0));
         let first = ((v0 - reference) / step).floor() as i64;
         let wave_painter = ui.painter_at(Rect::from_min_max(pos2(wave_left, full.top()), full.right_bottom()));
         for k in first..first + (span / step) as i64 + 2 {
             let t = reference + k as f64 * step;
             let x = to_x(t);
-            wave_painter.vline(x, ruler.bottom()..=full.bottom(), Stroke::new(1.0, theme::BORDER10));
-            wave_painter.vline(x, (ruler.bottom() - 8.0)..=ruler.bottom(), Stroke::new(1.0, theme::BORDER20));
+            wave_painter.vline(x, ruler.bottom()..=full.bottom(), Stroke::new(1.0, theme::BORDER10()));
+            wave_painter.vline(x, (ruler.bottom() - 8.0)..=ruler.bottom(), Stroke::new(1.0, theme::BORDER20()));
             for m in 1..5 {
                 let xm = to_x(t + step * m as f64 / 5.0);
-                wave_painter.vline(xm, (ruler.bottom() - 4.0)..=ruler.bottom(), Stroke::new(1.0, theme::BORDER20));
+                wave_painter.vline(xm, (ruler.bottom() - 4.0)..=ruler.bottom(), Stroke::new(1.0, theme::BORDER20()));
             }
             let label = if k == 0 { "0 s".to_string() } else if k > 0 { format!("+{}", format::time(k as f64 * step)) } else { format::time(k as f64 * step) };
-            wave_painter.text(pos2(x + 3.0, ruler.top() + 7.0), Align2::LEFT_TOP, label, FontId::proportional(11.0), theme::TEXT20);
+            wave_painter.text(pos2(x + 3.0, ruler.top() + 7.0), Align2::LEFT_TOP, label, FontId::proportional(11.0), theme::TEXT20());
         }
-        painter.text(pos2(full.left() + 10.0, ruler.center().y), Align2::LEFT_CENTER, format!("{} / div", format::time(step)), FontId::proportional(11.0), theme::TEXT30);
+        painter.text(pos2(full.left() + 10.0, ruler.center().y), Align2::LEFT_CENTER, format!("{} / div", format::time(step)), FontId::proportional(11.0), theme::TEXT30());
 
         // Rows.
         let s0 = (v0 * rate as f64).floor().max(cap.start as f64) as u64;
         let s1 = ((v0 + span) * rate as f64).ceil().min(cap.end as f64).max(s0 as f64) as u64;
-        for (i, &(ch, r, bub)) in rows.iter().enumerate() {
+        for (i, &(ch, r)) in rows.iter().enumerate() {
             if r.top() > full.bottom() {
                 break;
             }
             if i % 2 == 1 {
-                painter.rect_filled(Rect::from_min_max(pos2(wave_left, r.top()), r.right_bottom()), 0, Color32::from_white_alpha(3));
+                painter.rect_filled(Rect::from_min_max(pos2(wave_left, r.top()), r.right_bottom()), 0, theme::shade(3));
             }
-            painter.hline(full.x_range(), r.bottom(), Stroke::new(1.0, theme::BORDER10));
+            painter.hline(full.x_range(), r.bottom(), Stroke::new(1.0, theme::BORDER10()));
             let label_rect = Rect::from_min_max(r.left_top(), pos2(wave_left, r.bottom()));
-            painter.rect_filled(label_rect, 0, theme::BG20);
-            painter.hline(label_rect.x_range(), r.bottom(), Stroke::new(1.0, theme::BORDER10));
-            painter.vline(wave_left, r.y_range(), Stroke::new(1.0, theme::BORDER20));
+            painter.rect_filled(label_rect, 0, theme::BG20());
+            painter.hline(label_rect.x_range(), r.bottom(), Stroke::new(1.0, theme::BORDER10()));
+            painter.vline(wave_left, r.y_range(), Stroke::new(1.0, theme::BORDER20()));
             let col = theme::channel(ch);
             let sq = Rect::from_min_size(pos2(r.left() + 10.0, r.center().y - 11.0), vec2(22.0, 22.0));
-            painter.rect_filled(sq, 3, col);
-            painter.text(sq.center(), Align2::CENTER_CENTER, ch.to_string(), FontId::proportional(12.0), theme::BG0);
-            painter.text(pos2(sq.right() + 10.0, r.center().y), Align2::LEFT_CENTER, &self.names[ch], FontId::proportional(13.0), theme::TEXT10);
+            painter.rect_filled(sq, 3, theme::channel_tag(ch));
+            painter.text(sq.center(), Align2::CENTER_CENTER, ch.to_string(), FontId::proportional(12.0), Color32::from_rgb(20, 20, 21));
+            painter.text(pos2(sq.right() + 10.0, r.center().y), Align2::LEFT_CENTER, &self.names[ch], FontId::proportional(13.0), theme::TEXT10());
             if cap.trigger.is_some() && matches!(self.mode(), Mode::Trigger { ch: tc, .. } if tc == ch) {
-                painter.text(pos2(wave_left - 8.0, r.center().y), Align2::RIGHT_CENTER, "T", FontId::proportional(12.0), theme::WARNING);
+                painter.text(pos2(wave_left - 8.0, r.center().y), Align2::RIGHT_CENTER, "T", FontId::proportional(12.0), theme::WARNING());
             }
-            let wy_top = r.top() + bub + 8.0;
+            let wy_top = r.top() + 8.0;
             let wy_bot = r.bottom() - 8.0;
             if !cap.is_empty() && s1 > s0 {
                 draw_digital(&wave_painter, cap, ch, s0, s1, wave_left, wave_w, v0, span, wy_top, wy_bot, col);
-            }
-            if bub > 0.0 {
-                let by = Rect::from_min_max(pos2(wave_left, r.top() + theme::BUBBLE_PAD), pos2(full.right(), r.top() + theme::BUBBLE_PAD + theme::BUBBLE_H));
-                for a in &self.analyzers {
-                    draw_bubbles(&wave_painter, a, ch, s0, s1, by, &to_x, rate);
-                }
             }
             if let Some(p) = hover {
                 if r.contains(p) && p.x > wave_left && !cap.is_empty() && self.drag_range.is_none() {
@@ -1100,14 +972,14 @@ impl App {
                 }
             }
         }
-        if let Some(&(_, last, _)) = rows.last() {
+        if let Some(&(_, last)) = rows.last() {
             if last.bottom() < full.bottom() {
-                painter.rect_filled(Rect::from_min_max(pos2(full.left(), last.bottom() + 1.0), pos2(wave_left, full.bottom())), 0, theme::BG20);
-                painter.vline(wave_left, last.bottom()..=full.bottom(), Stroke::new(1.0, theme::BORDER20));
+                painter.rect_filled(Rect::from_min_max(pos2(full.left(), last.bottom() + 1.0), pos2(wave_left, full.bottom())), 0, theme::BG20());
+                painter.vline(wave_left, last.bottom()..=full.bottom(), Stroke::new(1.0, theme::BORDER20()));
             }
         }
         if rows.is_empty() {
-            painter.text(wave_rect.center(), Align2::CENTER_CENTER, "All channels are hidden", FontId::proportional(14.0), theme::TEXT30);
+            painter.text(wave_rect.center(), Align2::CENTER_CENTER, "All channels are hidden", FontId::proportional(14.0), theme::TEXT30());
         }
         // Range measurements.
         let mut all_ranges: Vec<(f64, f64, usize)> = self.ranges.iter().map(|m| (m.a, m.b, m.color)).collect();
@@ -1120,43 +992,43 @@ impl App {
             wave_painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, wave_rect.y_range()), 0, color.gamma_multiply(0.15));
             wave_painter.vline(x0, wave_rect.y_range(), Stroke::new(1.0, color));
             wave_painter.vline(x1, wave_rect.y_range(), Stroke::new(1.0, color));
-            let galley = wave_painter.layout_no_wrap(format::time((b - a).abs()), FontId::proportional(11.0), theme::TEXT0);
+            let galley = wave_painter.layout_no_wrap(format::time((b - a).abs()), FontId::proportional(11.0), Color32::WHITE);
             let br = Rect::from_center_size(pos2((x0 + x1) / 2.0, wave_rect.top() + 12.0), galley.size() + vec2(10.0, 4.0));
             wave_painter.rect_filled(br, 3, color);
-            wave_painter.galley(br.min + vec2(5.0, 2.0), galley, theme::TEXT0);
+            wave_painter.galley(br.min + vec2(5.0, 2.0), galley, Color32::WHITE);
         }
         // Timing markers.
         for (i, m) in self.markers.iter().enumerate() {
             if let Some(t) = m {
                 let x = to_x(*t);
-                let color = if i == 0 { theme::HIGHLIGHT } else { theme::RANGE[0] };
+                let color = if i == 0 { theme::HIGHLIGHT() } else { theme::RANGE[0] };
                 wave_painter.vline(x, ruler.top()..=full.bottom(), Stroke::new(1.5, color));
                 let head = Rect::from_min_size(pos2(x - 12.0, ruler.bottom() - 16.0), vec2(24.0, 14.0));
                 wave_painter.rect_filled(head, 3, color);
-                wave_painter.text(head.center(), Align2::CENTER_CENTER, if i == 0 { "A1" } else { "A2" }, FontId::proportional(10.0), theme::TEXT0);
+                wave_painter.text(head.center(), Align2::CENTER_CENTER, if i == 0 { "A1" } else { "A2" }, FontId::proportional(10.0), Color32::WHITE);
             }
         }
         if let [Some(a), Some(b)] = self.markers {
             let (x0, x1) = (to_x(a.min(b)), to_x(a.max(b)));
             let yy = ruler.bottom() + 10.0;
-            wave_painter.line_segment([pos2(x0, yy), pos2(x1, yy)], Stroke::new(1.0, theme::TEXT0));
-            wave_painter.text(pos2((x0 + x1) / 2.0, yy + 2.0), Align2::CENTER_TOP, format!("Δ {}", format::time((b - a).abs())), FontId::proportional(11.0), theme::TEXT0);
+            wave_painter.line_segment([pos2(x0, yy), pos2(x1, yy)], Stroke::new(1.0, theme::TEXT0()));
+            wave_painter.text(pos2((x0 + x1) / 2.0, yy + 2.0), Align2::CENTER_TOP, format!("Δ {}", format::time((b - a).abs())), FontId::proportional(11.0), theme::TEXT0());
         }
         // Hover cursor.
         if let Some(p) = hover {
             if p.x > wave_left && self.drag_range.is_none() {
-                wave_painter.vline(p.x, ruler.bottom()..=full.bottom(), Stroke::new(1.0, Color32::from_white_alpha(40)));
-                wave_painter.text(pos2(p.x + 4.0, ruler.bottom() - 2.0), Align2::LEFT_BOTTOM, format::time(to_t(p.x) - reference), FontId::proportional(10.0), theme::TEXT0);
+                wave_painter.vline(p.x, ruler.bottom()..=full.bottom(), Stroke::new(1.0, theme::shade(60)));
+                wave_painter.text(pos2(p.x + 4.0, ruler.bottom() - 2.0), Align2::LEFT_BOTTOM, format::time(to_t(p.x) - reference), FontId::proportional(10.0), theme::TEXT0());
             }
             if self.placing_marker.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
         }
         if cap.is_empty() && !self.runner.is_running() {
-            painter.text(wave_rect.center(), Align2::CENTER_CENTER, "Press Start to capture", FontId::proportional(16.0), theme::TEXT30);
+            painter.text(wave_rect.center(), Align2::CENTER_CENTER, "Press Start to capture", FontId::proportional(16.0), theme::TEXT30());
         }
         if let State::Running { waiting_for_trigger: true } = g.state {
-            painter.text(wave_rect.center_top() + vec2(0.0, 30.0), Align2::CENTER_CENTER, "Waiting for trigger…", FontId::proportional(15.0), theme::WARNING);
+            painter.text(wave_rect.center_top() + vec2(0.0, 30.0), Align2::CENTER_CENTER, "Waiting for trigger…", FontId::proportional(15.0), theme::WARNING());
         }
         drop(g);
         if want_fit {
@@ -1166,9 +1038,9 @@ impl App {
 }
 
 /// Snap a marker to the nearest edge of the channel under the pointer (within 8 px).
-fn snap(cap: &Capture, rows: &[(usize, Rect, f32)], p: Pos2, t: f64, to_x: impl Fn(f64) -> f32) -> f64 {
+fn snap(cap: &Capture, rows: &[(usize, Rect)], p: Pos2, t: f64, to_x: impl Fn(f64) -> f32) -> f64 {
     let rate = cap.sample_rate as f64;
-    if let Some(&(ch, _, _)) = rows.iter().find(|r| r.1.contains(p)) {
+    if let Some(&(ch, _)) = rows.iter().find(|r| r.1.contains(p)) {
         let s = (t * rate).max(0.0) as u64;
         let cands = [cap.prev_edge(ch, s), cap.next_edge(ch, s)];
         let best = cands.iter().flatten().map(|&e| e as f64 / rate).min_by(|a, b| (to_x(*a) - p.x).abs().total_cmp(&(to_x(*b) - p.x).abs()));
@@ -1230,51 +1102,7 @@ fn draw_digital(p: &egui::Painter, cap: &Capture, ch: usize, s0: u64, s1: u64, l
         }
     }
     if s1 >= cap.end && x_end < left + w {
-        p.vline(x_end, top..=bot, Stroke::new(1.0, theme::TEXT30));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_bubbles(p: &egui::Painter, a: &AnalyzerSlot, ch: usize, s0: u64, s1: u64, r: Rect, to_x: &impl Fn(f64) -> f32, rate: u64) {
-    let color = theme::analyzer(a.color);
-    let frames = &a.frames;
-    let lo = frames.partition_point(|f| f.channel < ch);
-    let hi = frames.partition_point(|f| f.channel <= ch);
-    let fr = &frames[lo..hi];
-    let first = fr.partition_point(|f| f.start < s0).saturating_sub(4);
-    let mut last_x = f32::MIN;
-    let mut drawn = 0;
-    for f in &fr[first..] {
-        if f.start > s1 {
-            break;
-        }
-        if f.end < s0 {
-            continue;
-        }
-        let x0 = to_x(f.start as f64 / rate as f64);
-        let x1 = to_x(f.end as f64 / rate as f64);
-        if f.start == f.end {
-            let c = if f.kind == "start" { theme::POSITIVE } else { theme::STOP };
-            p.circle_filled(pos2(x0, r.center().y), 4.0, c);
-            continue;
-        }
-        if x1 < last_x + 1.0 {
-            continue;
-        }
-        last_x = x1;
-        drawn += 1;
-        if drawn > 4000 {
-            break;
-        }
-        let br = Rect::from_x_y_ranges(x0..=x1.max(x0 + 1.0), r.y_range());
-        let fill = if f.error { theme::NEGATIVE } else { color };
-        p.rect_filled(br, CornerRadius::same(3), fill.gamma_multiply(0.9));
-        if br.width() > 14.0 {
-            let galley = p.layout_no_wrap(f.text.clone(), FontId::proportional(11.0), theme::BG0);
-            let gs = galley.size();
-            let clip = p.with_clip_rect(br.shrink2(vec2(2.0, 0.0)).intersect(p.clip_rect()));
-            clip.galley(pos2((br.center().x - gs.x / 2.0).max(br.left() + 3.0), br.center().y - gs.y / 2.0), galley, theme::BG0);
-        }
+        p.vline(x_end, top..=bot, Stroke::new(1.0, theme::TEXT30()));
     }
 }
 
@@ -1298,7 +1126,7 @@ fn pulse_readout(p: &egui::Painter, cap: &Capture, ch: usize, s: u64, top: f32, 
     }
     let (xa, xb) = (to_x(a as f64 / rate), to_x(b as f64 / rate));
     let yy = (top + bot) / 2.0;
-    let stroke = Stroke::new(1.0, theme::TEXT0);
+    let stroke = Stroke::new(1.0, theme::TEXT0());
     if xb - xa > 8.0 {
         p.line_segment([pos2(xa, yy), pos2(xb, yy)], stroke);
         p.line_segment([pos2(xa, yy), pos2(xa + 4.0, yy - 3.0)], stroke);
@@ -1306,12 +1134,12 @@ fn pulse_readout(p: &egui::Painter, cap: &Capture, ch: usize, s: u64, top: f32, 
         p.line_segment([pos2(xb, yy), pos2(xb - 4.0, yy - 3.0)], stroke);
         p.line_segment([pos2(xb, yy), pos2(xb - 4.0, yy + 3.0)], stroke);
     }
-    let galley = p.layout_no_wrap(text, FontId::proportional(11.0), theme::TEXT0);
+    let galley = p.layout_no_wrap(text, FontId::proportional(11.0), theme::TEXT0());
     let pos = pos2(((xa + xb) / 2.0 - galley.size().x / 2.0).max(p.clip_rect().left() + 2.0), yy - galley.size().y - 6.0);
     let bg = Rect::from_min_size(pos - vec2(4.0, 2.0), galley.size() + vec2(8.0, 4.0));
-    p.rect_filled(bg, 3, theme::BG0.gamma_multiply(0.9));
+    p.rect_filled(bg, 3, theme::BG0().gamma_multiply(0.9));
     p.rect_stroke(bg, 3, Stroke::new(1.0, col), StrokeKind::Inside);
-    p.galley(pos, galley, theme::TEXT0);
+    p.galley(pos, galley, theme::TEXT0());
 }
 
 struct RangeStats {
@@ -1352,7 +1180,7 @@ fn range_stats(cap: &Capture, ch: usize, a: u64, b: u64) -> RangeStats {
 }
 
 fn about(ui: &mut Ui) {
-    ui.label("Open Logic is an open-source logic analyser app written in Rust.");
+    ui.label(format!("Open Logic {} is an open-source logic analyser app written in Rust, licensed AGPL-3.0-or-later.", env!("CARGO_PKG_VERSION")));
     ui.add_space(8.0);
     ui.label(egui::RichText::new("Controls").strong());
     for (k, v) in [
@@ -1366,8 +1194,8 @@ fn about(ui: &mut Ui) {
         ("Hover a signal", "Pulse width, period, frequency, duty"),
     ] {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(k).monospace().color(theme::TEXT0));
-            ui.label(egui::RichText::new(v).color(theme::TEXT20));
+            ui.label(egui::RichText::new(k).monospace().color(theme::TEXT0()));
+            ui.label(egui::RichText::new(v).color(theme::TEXT20()));
         });
     }
     ui.add_space(8.0);
@@ -1395,14 +1223,6 @@ fn draw_icon(p: &egui::Painter, panel: Panel, c: Pos2, col: Color32) {
                 let d = vec2(a.cos(), a.sin());
                 p.line_segment([c + d * 7.0, c + d * 10.0], st);
             }
-        }
-        Panel::Analyzers => {
-            let pts = vec![
-                c + vec2(-10.0, 6.0), c + vec2(-6.0, 6.0), c + vec2(-6.0, -1.0), c + vec2(-1.0, -1.0),
-                c + vec2(-1.0, 6.0), c + vec2(4.0, 6.0), c + vec2(4.0, -1.0), c + vec2(10.0, -1.0),
-            ];
-            p.add(egui::Shape::line(pts, st));
-            p.rect_stroke(Rect::from_center_size(c + vec2(0.0, -8.0), vec2(18.0, 5.0)), 2, Stroke::new(1.2, col), StrokeKind::Middle);
         }
         Panel::Measurements => {
             p.line_segment([c + vec2(-9.0, -6.0), c + vec2(-9.0, 6.0)], st);

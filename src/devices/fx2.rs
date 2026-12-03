@@ -273,10 +273,11 @@ fn stream(mut ep: Endpoint<Bulk, In>, intf: Interface, size: usize, keep: usize,
         }
         let Some(c) = ep.wait_next_complete(Duration::from_millis(20)) else {
             if stop_sent.is_none() && last_data.elapsed() > Duration::from_secs(2) {
-                last_data = Instant::now();
-                if let Err(e) = control_in(&intf, REQ_STATUS, 0, 4) {
-                    break Some(format!("Lost the analyser: {e}"));
-                }
+                // Every rate fills a transfer well within this time.
+                break Some(match control_in(&intf, REQ_STATUS, 0, 4) {
+                    Ok(st) => format!("The analyser stopped sending data (status {st:02X?}). Start again; if it repeats, unplug it and plug it in."),
+                    Err(e) => format!("Lost the analyser: {e}"),
+                });
             }
             continue;
         };
@@ -296,7 +297,6 @@ fn stream(mut ep: Endpoint<Bulk, In>, intf: Interface, size: usize, keep: usize,
             data = kept;
         }
         if !data.is_empty() && tx.send(DeviceEvent::Data(data)).is_err() {
-            let _ = control_out(&intf, REQ_STOP, 1, &[]);
             break None;
         }
         if n < size {
@@ -310,6 +310,8 @@ fn stream(mut ep: Endpoint<Bulk, In>, intf: Interface, size: usize, keep: usize,
         let _ = tx.send(DeviceEvent::Error(e));
     }
     let _ = tx.send(DeviceEvent::Ended);
+    // Nothing may keep running or stay buffered (harmless after a normal end).
+    let _ = control_out(&intf, REQ_STOP, 1, &[]);
     ep.cancel_all();
     while ep.pending() > 0 {
         if ep.wait_next_complete(Duration::from_millis(500)).is_none() {

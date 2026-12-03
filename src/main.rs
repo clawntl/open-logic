@@ -1,7 +1,6 @@
 //! Open Logic — an open-source logic analyser app in Rust.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod analyzers;
 mod app;
 mod capture;
 mod devices;
@@ -20,12 +19,6 @@ fn main() -> eframe::Result {
         if args[i] == "--screenshot" {
             screenshot = args.get(i + 1).map(PathBuf::from);
             i += 1;
-        } else if args[i] == "--write-firmware" {
-            // Save the built-in FX2 firmware image (for flashing or inspection).
-            if let Some(p) = args.get(i + 1) {
-                std::fs::write(p, devices::fx2_firmware::build()).expect("write firmware");
-            }
-            return Ok(());
         }
         i += 1;
     }

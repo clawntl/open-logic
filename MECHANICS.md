@@ -20,29 +20,11 @@ WinUSB-based Rust library (nusb) can open it without a new driver.
 - 100 kHz, 50 kHz, 25 kHz: hardware runs at 200 kHz (divider 0xEF = 239) and keeps every 2nd / 4th / 8th sample.
 - Anything else → "invalid sample rate".
 - Rebuild: offered rates 24, 16, 12, 8, 6, 4, 3, 2, 1 MS/s, 500, 250, 200, 100, 50, 25 kS/s.
-  With the open fx2lafw firmware the 16-bit delay register allows the low rates directly
-  (delay = 48 MHz / rate − 1, 30 MHz clock when 48 MHz doesn't divide evenly).
 
 ## Firmware
-The original uploads Saleae's own closed FX2 firmware. Its download path (Saleae::DownloadFirmware 0x181213210,
-Saleae::IsFirmwareDownloaded 0x181217d50) and the capture start path are deliberately obfuscated
-(opaque predicates, rdtsc timing checks, encoded constants, a seeded "reseed" command channel), so the
-image and command protocol were **not** lifted. Instead the rebuild ships its **own open-source firmware**
-("Open Logic FX2 firmware", `src/devices/fx2_firmware.rs`), written in 8051 machine code by a small
-assembler inside the app (no 8051 compiler needed). Not sigrok fx2lafw.
-
-- Upload: FX2 built-in vendor request 0xA0 to CPUCS 0xE600 (1 = hold in reset), image in 4 KiB chunks
-  from address 0, CPUCS = 0 to run.
-- The firmware keeps RENUM = 0, so the device keeps its EEPROM identity (0925:3881) and the chip's
-  default descriptors — the WinUSB driver already installed keeps working. Host selects alt setting 1.
-  If a previous firmware had set RENUM, ours disconnects and hands enumeration back to the core.
-- Commands on bulk EP1 OUT: 0x01 START (IFCONFIG byte + 32-byte GPIF waveform), 0x02 STOP.
-- Sampling: GPIF FIFO-read of port B (8 probes) into EP6 with AUTOIN (512-byte packets), streamed on bulk EP 0x86.
-- Timing: waveform = up to 6 delay states (1–256 clocks each) + one decision-point state that latches
-  the data and loops back to state 0. Sample period = delay + 1 clocks, the same rule as the original
-  (divider = 48 MHz / rate − 1). 30 MHz interface clock is used when 48 MHz can't express the rate
-  within 6 states (e.g. 25 kHz).
-- **Not yet tested on real hardware** (no device attached during the build).
+The app uses [fx2-open-logic-fw](https://github.com/clawntl/fx2-open-logic-fw) (`firmware/`), not the original's image.
+See its PROTOCOL.md; the host side is `src/devices/fx2.rs`. Rates come straight from the 48 MHz clock
+(period 2..1537 clocks); 25 kS/s is 50 kS/s with every second sample kept.
 
 ## Capture modes (CaptureModeSelector.tsx)
 | UI name | internal | meaning |
@@ -67,13 +49,8 @@ Glitch filter max width: 500 samples (`MAX_GLITCH_WIDTH`, app/utils/defaults.ts)
 - Zoom limits: at most 25 px per sample, at least 20 samples on screen; zoom-to-fit margin 10 %.
 - Font: Roboto 13 px body (egui default proportional font used instead).
 
-## Analyzers (built-in DLL setting labels)
-- Async Serial: Bit Rate (Bits/s), Bits per Frame (8 standard), 1 / 1.5 / 2 stop bits, No / Even / Odd parity,
-  LSB/MSB first, inverted signal; reports framing and parity errors.
-- I2C: SDA + SCL, start/stop, address + R/W, data, ACK/NAK ("Missing ACK/NAK"); CSV header
-  `Time [s],Packet ID,Address,Data,Read/Write,ACK/NAK`.
-- SPI: MOSI, MISO, Clock, Enable; CPOL 0/1, CPHA 0/1, enable active low/high, 8 bits per transfer, MSB first.
-- Default serial bit rate 9600 — **estimated** (not found as a literal).
+## Analyzers
+Removed for now. The earlier code is at the git tag `with-analyzers` (it does not compile: eight files are missing).
 
 ## Measurements
 Hover pulse readout (width, period, frequency, duty), timing marker pair (Δt), range measurement
