@@ -1,0 +1,5 @@
+/target
+/fx2-firmware/
+/shots/
+__pycache__/
+*.olcap
