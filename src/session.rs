@@ -116,8 +116,10 @@ fn run(
 ) -> Box<dyn Device> {
     let mut trigger_scan_from = 0u64;
     let mut failure = None;
+    let mut stopped = false;
     loop {
         if stop_rx.try_recv().is_ok() {
+            stopped = true;
             break;
         }
         let ev = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -185,6 +187,24 @@ fn run(
         }
     }
     device.stop();
+    if stopped {
+        // Samples taken before the stop but not processed yet.
+        let mut s = shared.lock().unwrap();
+        for ev in rx.try_iter() {
+            match ev {
+                DeviceEvent::Data(d) => s.capture.push_raw(&d, bps),
+                DeviceEvent::Error(e) => failure = Some(e),
+                _ => {}
+            }
+        }
+        let (start, end) = (s.capture.start, s.capture.end);
+        if let Mode::Looping { buffer_s } = mode {
+            let keep = ((buffer_s * rate as f64) as u64).max(1);
+            if end - start > keep {
+                s.capture.trim_before(end - keep);
+            }
+        }
+    }
     // Drop edges recorded past the end point (Timer/Trigger cut).
     let mut s = shared.lock().unwrap();
     let end = s.capture.end;

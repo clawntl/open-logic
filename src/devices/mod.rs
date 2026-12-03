@@ -10,7 +10,6 @@
 
 pub mod demo;
 pub mod fx2;
-pub mod fx2_firmware;
 
 use std::sync::mpsc::Sender;
 
@@ -44,12 +43,20 @@ pub trait Driver: Send + Sync {
     fn name(&self) -> &'static str;
     fn scan(&self) -> Vec<DeviceInfo>;
     fn open(&self, info: &DeviceInfo) -> Result<Box<dyn Device>, String>;
+    /// Open it and load its firmware again, if it has any.
+    fn reload(&self, info: &DeviceInfo) -> Result<Box<dyn Device>, String> {
+        self.open(info)
+    }
 }
 
 pub trait Device: Send {
     fn info(&self) -> &DeviceInfo;
     fn channel_count(&self) -> usize;
     fn sample_rates(&self) -> Vec<u64>;
+    /// What the device reports about itself, for the Device page.
+    fn details(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     fn bytes_per_sample(&self) -> usize {
         if self.channel_count() > 8 {
             2

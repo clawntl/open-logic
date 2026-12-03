@@ -2,8 +2,9 @@
 name = "open-logic"
 version = "0.1.0"
 edition = "2021"
-description = "Open-source logic analyser software (Rust + egui) with a pluggable device driver framework"
-license = "MIT OR Apache-2.0"
+description = "Open-source logic analyser software (Rust + egui) for FX2 logic analysers"
+repository = "https://github.com/clawntl/open-logic"
+license = "AGPL-3.0-or-later"
 
 [[bin]]
 name = "open-logic"
