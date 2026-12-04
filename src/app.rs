@@ -1,5 +1,6 @@
 mod analyzers;
 mod pages;
+mod sessions;
 mod updates;
 
 use crate::capture::{Capture, TriggerKind};
@@ -110,6 +111,14 @@ pub struct App {
     toast: Option<(String, f64)>,
     screenshot: Option<Screenshot>,
     file_path: Option<PathBuf>,
+    /// Nothing would be lost by closing this session.
+    saved: bool,
+    /// Every session; the entry of the one on screen is a placeholder (see `swap_session`).
+    sessions: Vec<sessions::Session>,
+    active: usize,
+    next_session: usize,
+    title: String,
+    closing: Option<usize>,
 }
 
 impl App {
@@ -118,13 +127,8 @@ impl App {
         theme::apply(&cc.egui_ctx, if arg("--light") { false } else { arg("--dark") || theme::load_dark() });
         let device_list = devices::scan_all();
         let selected = device_list.iter().find(|d| d.driver != "demo").or(device_list.first()).cloned();
-        // Start with a demo capture on screen, like opening a saved session.
         let rate = 24_000_000;
-        let mut cap = Capture::new(rate, 8);
-        let pat = devices::demo::pattern(rate);
-        for _ in 0..5 {
-            cap.push_raw(&pat, 1);
-        }
+        let cap = Capture::new(rate, 8);
         let autostart = arg("--start");
         let first_ch = if arg("--from-1") { 1 } else if arg("--from-0") { 0 } else { (theme::setting("first-channel").as_deref() == Some("1")) as usize };
         let shot = screenshot.is_some();
@@ -136,7 +140,7 @@ impl App {
             device_error: None,
             rates: devices::fx2::RATES.to_vec(),
             rate,
-            mode_idx: 1,
+            mode_idx: 0,
             buffer_s: 1.0,
             duration_s: 1.0,
             trig_ch: 0,
@@ -166,10 +170,13 @@ impl App {
             toast: None,
             screenshot: screenshot.map(|path| Screenshot { path, frames: 0, started: std::time::Instant::now(), requested: false, done: Arc::new(AtomicBool::new(false)) }),
             file_path: None,
+            saved: true,
+            sessions: vec![sessions::Session::empty(String::new(), Vec::new())],
+            active: 0,
+            next_session: 1,
+            title: "Session 0".into(),
+            closing: None,
         };
-        for (i, n) in ["UART TX", "I2C SCL", "I2C SDA", "SPI CLK", "SPI MOSI", "SPI MISO", "SPI CS", "PWM"].iter().enumerate() {
-            app.names[i] = n.to_string();
-        }
         if arg("--updates") {
             app.upd.window = true;
             app.check_update();
@@ -215,6 +222,7 @@ impl App {
         match self.runner.start(dev, self.rate, self.mode()) {
             Ok(()) => {
                 self.follow_live = true;
+                self.saved = false;
                 self.markers = [None, None];
                 self.ranges.clear();
             }
@@ -357,6 +365,7 @@ impl eframe::App for App {
         }
         self.header(ui);
         self.update_window(&ctx);
+        self.close_question(&ctx);
         if self.page != Page::Capture {
             match self.page {
                 Page::Analyzers => self.analyzers_page(ui),
@@ -450,7 +459,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.closing.is_some() {
             return;
         }
         let (space, fit, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::F), i.key_pressed(egui::Key::Escape)));
@@ -537,13 +546,19 @@ impl App {
             if let Some(p) = rfd::FileDialog::new().add_filter("Open Logic capture", &["olcap"]).pick_file() {
                 match fileio::load(&p) {
                     Ok(f) => {
-                        self.runner.stop();
+                        if self.runner.is_running() {
+                            self.stop_capture();
+                        }
+                        if !self.saved {
+                            self.new_session();
+                        }
                         self.hidden = vec![false; f.names.len()];
                         // default names are stored counting from 0
                         self.names = renumber(&f.names, 0, self.first_ch);
                         self.notes = f.notes;
                         self.runner = Runner::new(f.capture);
                         self.file_path = Some(p);
+                        self.saved = true;
                         self.zoom_fit();
                         self.decode_all();
                     }
@@ -558,6 +573,7 @@ impl App {
                 match fileio::save(&p, &cap, &renumber(&self.names, self.first_ch, 0), &self.notes) {
                     Ok(()) => {
                         self.toast(ui.ctx(), "Capture saved");
+                        self.saved = true;
                         self.file_path = Some(p);
                     }
                     Err(e) => self.toast(ui.ctx(), e),
@@ -584,13 +600,7 @@ impl App {
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
-            let name = self.file_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or("Session 0".into());
-            let (rect, _) = ui.allocate_exact_size(vec2(150.0, theme::BOTTOM_BAR_H), Sense::hover());
-            ui.painter().rect_filled(rect, 0, theme::BG10());
-            ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(2.0, theme::PRIMARY()));
-            ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), theme::TEXT0());
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("+").color(theme::TEXT20())).on_hover_text("One session at a time in this version");
+            self.session_tabs(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 let g = self.runner.shared.lock().unwrap();
@@ -639,7 +649,9 @@ impl App {
             Panel::Device => self.device_panel(ui),
             Panel::Measurements => self.measurements_panel(ui),
             Panel::Notes => {
-                ui.add(egui::TextEdit::multiline(&mut self.notes).desired_rows(20).desired_width(f32::INFINITY).hint_text("Notes saved with the capture"));
+                if ui.add(egui::TextEdit::multiline(&mut self.notes).desired_rows(20).desired_width(f32::INFINITY).hint_text("Notes saved with the capture")).changed() {
+                    self.saved = false;
+                }
             }
             Panel::About => about(ui),
         });
@@ -742,6 +754,9 @@ impl App {
             ui.selectable_value(&mut first, 1, "1–8").on_hover_text("Number the channels from 1");
             if first != self.first_ch {
                 self.names = renumber(&self.names, self.first_ch, first);
+                for s in &mut self.sessions {
+                    s.names = renumber(&s.names, self.first_ch, first);
+                }
                 self.first_ch = first;
                 theme::save_setting("first-channel", &first.to_string());
             }

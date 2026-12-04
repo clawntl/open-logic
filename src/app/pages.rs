@@ -62,6 +62,10 @@ impl App {
         let ctx = ui.ctx().clone();
         egui::Panel::top("header").frame(egui::Frame::new().fill(theme::HEADER).inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
+                let logo = self.logo_texture();
+                egui::Frame::new().fill(theme::HEADER_ICON).corner_radius(8).inner_margin(Margin::same(2)).show(ui, |ui| {
+                    ui.image((logo.id(), vec2(28.0, 28.0)));
+                });
                 ui.label(RichText::new("Open Logic").size(20.0).strong().color(Color32::WHITE));
                 ui.add_space(24.0);
                 for (p, name) in [(Page::Capture, "Logic Analyzer"), (Page::Analyzers, "Analyzers"), (Page::Firmware, "⬆  Device & Firmware")] {

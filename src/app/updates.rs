@@ -229,7 +229,7 @@ impl App {
         }
     }
 
-    fn logo_texture(&mut self) -> egui::TextureHandle {
+    pub(super) fn logo_texture(&mut self) -> egui::TextureHandle {
         let ctx = &self.ctx;
         self.logo
             .get_or_insert_with(|| {

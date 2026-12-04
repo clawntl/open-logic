@@ -114,6 +114,7 @@ pub const ZOOM_FIT_MARGIN: f64 = 0.1;
 
 // CAN Bench header
 pub const HEADER: Color32 = hex(0x22345C);
+pub const HEADER_ICON: Color32 = hex(0xE8EEFA);
 pub const HEADER_BUTTON: Color32 = hex(0x374C7D);
 pub const HEADER_STROKE: Color32 = hex(0x6E87BE);
 pub const HEADER_ON: Color32 = hex(0xDCE6FA);
