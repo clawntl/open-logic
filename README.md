@@ -8,6 +8,8 @@ Device & Firmware page and light/dark switch follow [CAN Bench](https://github.c
 - Reports when the computer can't keep up, and keeps everything up to that point
 - Timing markers, range measurements, pulse readout, save/open, CSV export
 - Demo device for trying it without hardware
+- Channels numbered 0–7 or 1–8
+- Updates itself from GitHub releases (asks GitHub at start; can be turned off)
 - Protocol analyzers are not included yet
 
 `cargo run --release`. On Windows the analyser needs the WinUSB driver.

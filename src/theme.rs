@@ -144,13 +144,20 @@ pub fn config_dir() -> PathBuf {
     };
     base.unwrap_or_default().join("OpenLogic")
 }
-pub fn load_dark() -> bool {
-    std::fs::read_to_string(config_dir().join("theme.txt")).map(|s| s.trim() != "light").unwrap_or(true)
+/// One setting, kept as `<name>.txt`.
+pub fn setting(name: &str) -> Option<String> {
+    std::fs::read_to_string(config_dir().join(format!("{name}.txt"))).ok().map(|s| s.trim().to_string())
 }
-pub fn save_dark(dark: bool) {
+pub fn save_setting(name: &str, value: &str) {
     let d = config_dir();
     let _ = std::fs::create_dir_all(&d);
-    let _ = std::fs::write(d.join("theme.txt"), if dark { "dark" } else { "light" });
+    let _ = std::fs::write(d.join(format!("{name}.txt")), value);
+}
+pub fn load_dark() -> bool {
+    setting("theme").as_deref() != Some("light")
+}
+pub fn save_dark(dark: bool) {
+    save_setting("theme", if dark { "dark" } else { "light" });
 }
 
 pub fn apply(ctx: &egui::Context, dark: bool) {

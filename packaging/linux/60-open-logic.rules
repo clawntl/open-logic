@@ -1,0 +1,4 @@
+# Open Logic: let normal users open FX2 logic analysers without root.
+# Install:  sudo cp 60-open-logic.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+# Then unplug and replug the analyser. The number must stay below 73 (73-seat-late.rules applies "uaccess").
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0925", ATTRS{idProduct}=="3881", MODE="0660", TAG+="uaccess"

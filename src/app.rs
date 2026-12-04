@@ -1,4 +1,6 @@
+mod analyzers;
 mod pages;
+mod updates;
 
 use crate::capture::{Capture, TriggerKind};
 use crate::devices::{self, Device, DeviceInfo};
@@ -34,6 +36,7 @@ impl Panel {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Capture,
+    Analyzers,
     Firmware,
 }
 
@@ -86,6 +89,11 @@ pub struct App {
     runner: Runner,
     names: Vec<String>,
     hidden: Vec<bool>,
+    /// Number shown for the first channel: 0 or 1.
+    first_ch: usize,
+    analyzers: Vec<crate::analyzers::Instance>,
+    upd: updates::Upd,
+    logo: Option<egui::TextureHandle>,
     view_start: f64,
     view_span: f64,
     follow_live: bool,
@@ -118,6 +126,8 @@ impl App {
             cap.push_raw(&pat, 1);
         }
         let autostart = arg("--start");
+        let first_ch = if arg("--from-1") { 1 } else if arg("--from-0") { 0 } else { (theme::setting("first-channel").as_deref() == Some("1")) as usize };
+        let shot = screenshot.is_some();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             device_list,
@@ -134,12 +144,16 @@ impl App {
             after_s: 0.1,
             pre_s: 0.05,
             runner: Runner::new(cap),
-            names: (0..8).map(|i| format!("Channel {i}")).collect(),
+            names: (0..8).map(|i| default_name(i, first_ch)).collect(),
             hidden: vec![false; 8],
+            first_ch,
+            analyzers: Vec::new(),
+            upd: updates::Upd::load(),
+            logo: None,
             view_start: 0.0,
             view_span: 400e-6,
             follow_live: false,
-            page: if std::env::args().any(|a| a == "--firmware") { Page::Firmware } else { Page::Capture },
+            page: if arg("--firmware") { Page::Firmware } else if arg("--analyzers") { Page::Analyzers } else { Page::Capture },
             opening: None,
             log: Vec::new(),
             panel: Panel::Device,
@@ -155,6 +169,12 @@ impl App {
         };
         for (i, n) in ["UART TX", "I2C SCL", "I2C SDA", "SPI CLK", "SPI MOSI", "SPI MISO", "SPI CS", "PWM"].iter().enumerate() {
             app.names[i] = n.to_string();
+        }
+        if arg("--updates") {
+            app.upd.window = true;
+            app.check_update();
+        } else if app.upd.auto && !shot && !arg("--no-update-check") {
+            app.check_update();
         }
         if autostart {
             app.start_capture();
@@ -245,7 +265,7 @@ impl App {
             Ok(d) => {
                 self.rates = d.sample_rates();
                 while self.names.len() < d.channel_count() {
-                    self.names.push(format!("Channel {}", self.names.len()));
+                    self.names.push(default_name(self.names.len(), self.first_ch));
                     self.hidden.push(false);
                 }
                 let what: Vec<String> = d.details().iter().map(|(k, v)| format!("{k} {v}")).collect();
@@ -284,6 +304,7 @@ impl App {
             }
             None => self.device = Some(d),
         }
+        self.decode_all();
     }
 
     fn stop_capture(&mut self) {
@@ -326,6 +347,8 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         self.poll_opening();
+        self.poll_upd();
+        self.poll_analyzers();
         if self.opening.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -333,8 +356,12 @@ impl eframe::App for App {
             self.shortcuts(&ctx);
         }
         self.header(ui);
-        if self.page == Page::Firmware {
-            self.firmware_page(ui);
+        self.update_window(&ctx);
+        if self.page != Page::Capture {
+            match self.page {
+                Page::Analyzers => self.analyzers_page(ui),
+                _ => self.firmware_page(ui),
+            }
             self.show_toast(&ctx);
             self.handle_screenshot(&ctx);
             return;
@@ -512,11 +539,13 @@ impl App {
                     Ok(f) => {
                         self.runner.stop();
                         self.hidden = vec![false; f.names.len()];
-                        self.names = f.names;
+                        // default names are stored counting from 0
+                        self.names = renumber(&f.names, 0, self.first_ch);
                         self.notes = f.notes;
                         self.runner = Runner::new(f.capture);
                         self.file_path = Some(p);
                         self.zoom_fit();
+                        self.decode_all();
                     }
                     Err(e) => self.toast(ui.ctx(), e),
                 }
@@ -526,7 +555,7 @@ impl App {
             ui.close();
             if let Some(p) = rfd::FileDialog::new().add_filter("Open Logic capture", &["olcap"]).set_file_name("capture.olcap").save_file() {
                 let cap = self.runner.shared.lock().unwrap().capture.clone();
-                match fileio::save(&p, &cap, &self.names, &self.notes) {
+                match fileio::save(&p, &cap, &renumber(&self.names, self.first_ch, 0), &self.notes) {
                     Ok(()) => {
                         self.toast(ui.ctx(), "Capture saved");
                         self.file_path = Some(p);
@@ -706,10 +735,22 @@ impl App {
         });
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Channels").color(theme::TEXT20()));
+        ui.horizontal(|ui| {
+            ui.label("Numbering");
+            let mut first = self.first_ch;
+            ui.selectable_value(&mut first, 0, "0–7").on_hover_text("Number the channels from 0");
+            ui.selectable_value(&mut first, 1, "1–8").on_hover_text("Number the channels from 1");
+            if first != self.first_ch {
+                self.names = renumber(&self.names, self.first_ch, first);
+                self.first_ch = first;
+                theme::save_setting("first-channel", &first.to_string());
+            }
+        });
         for i in 0..self.names.len() {
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                ui.painter().rect_filled(r, 2, theme::channel(i));
+                let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                ui.painter().rect_filled(r, 2, theme::channel_tag(i));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, (i + self.first_ch).to_string(), FontId::proportional(11.0), Color32::from_rgb(20, 20, 21));
                 let mut shown = !self.hidden[i];
                 if ui.checkbox(&mut shown, "").on_hover_text("Show this channel").changed() {
                     self.hidden[i] = !shown;
@@ -953,7 +994,7 @@ impl App {
             let col = theme::channel(ch);
             let sq = Rect::from_min_size(pos2(r.left() + 10.0, r.center().y - 11.0), vec2(22.0, 22.0));
             painter.rect_filled(sq, 3, theme::channel_tag(ch));
-            painter.text(sq.center(), Align2::CENTER_CENTER, ch.to_string(), FontId::proportional(12.0), Color32::from_rgb(20, 20, 21));
+            painter.text(sq.center(), Align2::CENTER_CENTER, (ch + self.first_ch).to_string(), FontId::proportional(12.0), Color32::from_rgb(20, 20, 21));
             painter.text(pos2(sq.right() + 10.0, r.center().y), Align2::LEFT_CENTER, &self.names[ch], FontId::proportional(13.0), theme::TEXT10());
             if cap.trigger.is_some() && matches!(self.mode(), Mode::Trigger { ch: tc, .. } if tc == ch) {
                 painter.text(pos2(wave_left - 8.0, r.center().y), Align2::RIGHT_CENTER, "T", FontId::proportional(12.0), theme::WARNING());
@@ -1177,6 +1218,30 @@ fn range_stats(cap: &Capture, ch: usize, a: u64, b: u64) -> RangeStats {
         st.max_pulse = Some(mx as f64);
     }
     st
+}
+
+fn default_name(i: usize, first: usize) -> String {
+    format!("Channel {}", i + first)
+}
+
+/// Default channel names follow the numbering; names the user typed stay.
+fn renumber(names: &[String], from: usize, to: usize) -> Vec<String> {
+    names.iter().enumerate().map(|(i, n)| if *n == default_name(i, from) { default_name(i, to) } else { n.clone() }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbering() {
+        let zero: Vec<String> = (0..8).map(|i| default_name(i, 0)).collect();
+        let mut one = renumber(&zero, 0, 1);
+        assert_eq!((one[0].as_str(), one[7].as_str()), ("Channel 1", "Channel 8"));
+        assert_eq!(renumber(&one, 1, 0), zero);
+        one[2] = "SDA".into();
+        assert_eq!(renumber(&one, 1, 0)[2], "SDA");
+    }
 }
 
 fn about(ui: &mut Ui) {

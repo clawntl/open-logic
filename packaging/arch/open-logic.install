@@ -1,0 +1,13 @@
+_reload_udev() {
+  udevadm control --reload 2>/dev/null
+  udevadm trigger --subsystem-match=usb 2>/dev/null
+}
+
+post_install() {
+  _reload_udev
+  echo ">> Open Logic: udev rules installed. If your analyser is plugged in, unplug and replug it."
+}
+
+post_upgrade() {
+  _reload_udev
+}

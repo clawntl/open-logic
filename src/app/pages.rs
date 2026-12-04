@@ -7,8 +7,6 @@ use crate::session::State;
 use crate::theme;
 use egui::{vec2, Color32, Margin, RichText, Stroke, Ui};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 pub(super) fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(theme::CARD())
@@ -45,7 +43,7 @@ impl Note {
 }
 
 /// A small coloured pill.
-fn chip(ui: &mut Ui, text: &str, note: Note) {
+pub(super) fn chip(ui: &mut Ui, text: &str, note: Note) {
     let (fg, bg) = note.colors();
     egui::Frame::new().fill(bg).corner_radius(10).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| ui.label(RichText::new(text).color(fg)));
 }
@@ -66,7 +64,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Open Logic").size(20.0).strong().color(Color32::WHITE));
                 ui.add_space(24.0);
-                for (p, name) in [(Page::Capture, "Logic Analyzer"), (Page::Firmware, "⬆  Device & Firmware")] {
+                for (p, name) in [(Page::Capture, "Logic Analyzer"), (Page::Analyzers, "Analyzers"), (Page::Firmware, "⬆  Device & Firmware")] {
                     let on = self.page == p;
                     let b = egui::Button::new(RichText::new(name).color(if on { theme::HEADER_ON_TEXT } else { Color32::WHITE }))
                         .fill(if on { theme::HEADER_ON } else { theme::HEADER_BUTTON });
@@ -75,7 +73,7 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("v{VERSION}")).color(theme::HEADER_ON));
+                    self.update_button(ui);
                     ui.add_space(8.0);
                     let dark = theme::is_dark();
                     let b = egui::Button::new(RichText::new(if dark { "☀  Light mode" } else { "🌙  Dark mode" }).color(Color32::WHITE))

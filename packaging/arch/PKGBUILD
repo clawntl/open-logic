@@ -1,0 +1,48 @@
+# Arch Linux / CachyOS package for Open Logic, built from the repository this file is in:
+#   cd packaging/arch && makepkg -si
+# The version comes from Cargo.toml. CI builds it for every push and attaches it to releases.
+
+pkgname=open-logic
+pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../../Cargo.toml" | head -n1)
+pkgrel=1
+pkgdesc="Logic analyser for FX2 8-channel analysers"
+arch=('x86_64' 'aarch64')
+url="https://github.com/clawntl/open-logic"
+license=('AGPL-3.0-or-later')
+# libxkbcommon, wayland, libglvnd and the X libraries are loaded at run time by the GUI toolkit
+depends=('gcc-libs' 'glibc' 'systemd-libs' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libglvnd'
+         'libx11' 'libxcursor' 'libxrandr' 'libxi' 'hicolor-icon-theme')
+makedepends=('cargo')
+optdepends=('xdg-desktop-portal: file open/save dialogs'
+            'polkit: install updates from inside Open Logic')
+install=open-logic.install
+options=('!lto' '!debug')
+
+_root() {
+  cd "$startdir/../.."
+}
+
+build() {
+  _root
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --manifest-path Cargo.toml --release --locked
+}
+
+check() {
+  _root
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --release --locked
+}
+
+package() {
+  _root
+  install -Dm755 "$srcdir/target/release/open-logic" "$pkgdir/usr/bin/open-logic"
+  install -Dm644 packaging/linux/60-open-logic.rules "$pkgdir/usr/lib/udev/rules.d/60-open-logic.rules"
+  install -Dm644 packaging/linux/open-logic.desktop "$pkgdir/usr/share/applications/open-logic.desktop"
+  install -Dm644 packaging/linux/open-logic.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/open-logic.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname/"
+  chmod -R u=rwX,go=rX "$pkgdir/usr/share/doc/$pkgname"
+}

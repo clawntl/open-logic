@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Open Logic
+GenericName=Logic Analyser
+Comment=Logic analyser for FX2 8-channel analysers
+Exec=open-logic
+Icon=open-logic
+Terminal=false
+Categories=Development;Electronics;Engineering;
+Keywords=logic;analyser;analyzer;FX2;
+StartupWMClass=open-logic

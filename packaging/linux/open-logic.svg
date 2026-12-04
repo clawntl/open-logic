@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="#22345c"/>
+  <!-- three digital channels -->
+  <path d="M18 44 H34 V27 H50 V44 H64 V27 H92 V44 H110" fill="none" stroke="#6ee678" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18 70 H28 V53 H54 V70 H68 V53 H80 V70 H110" fill="none" stroke="#78a0ff" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18 96 H44 V79 H58 V96 H84 V79 H98 V96 H110" fill="none" stroke="#b59bff" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
