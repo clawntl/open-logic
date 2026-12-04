@@ -32,7 +32,7 @@ fn step(ui: &mut Ui, n: &str, title: &str) {
 }
 
 impl Note {
-    fn colors(self) -> (Color32, Color32) {
+    fn colours(self) -> (Color32, Color32) {
         match self {
             Note::Good => (theme::th(0x14692D, 0x8CE1A0), theme::th(0xDFF4E4, 0x1E3E28)),
             Note::Warn => (theme::th(0x965000, 0xFAC378), theme::th(0xFFF1DC, 0x463419)),
@@ -44,13 +44,13 @@ impl Note {
 
 /// A small coloured pill.
 pub(super) fn chip(ui: &mut Ui, text: &str, note: Note) {
-    let (fg, bg) = note.colors();
+    let (fg, bg) = note.colours();
     egui::Frame::new().fill(bg).corner_radius(10).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| ui.label(RichText::new(text).color(fg)));
 }
 
 /// A full-width coloured note.
 pub(super) fn banner(ui: &mut Ui, text: &str, note: Note) {
-    let (fg, bg) = note.colors();
+    let (fg, bg) = note.colours();
     egui::Frame::new().fill(bg).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(text).color(fg));
@@ -68,7 +68,7 @@ impl App {
                 });
                 ui.label(RichText::new("Open Logic").size(20.0).strong().color(Color32::WHITE));
                 ui.add_space(24.0);
-                for (p, name) in [(Page::Capture, "Logic Analyzer"), (Page::Analyzers, "Analyzers"), (Page::Firmware, "⬆  Device & Firmware")] {
+                for (p, name) in [(Page::Capture, "Logic Analyser"), (Page::Analysers, "Analysers"), (Page::Firmware, "⬆  Device & Firmware")] {
                     let on = self.page == p;
                     let b = egui::Button::new(RichText::new(name).color(if on { theme::HEADER_ON_TEXT } else { Color32::WHITE }))
                         .fill(if on { theme::HEADER_ON } else { theme::HEADER_BUTTON });
@@ -207,7 +207,7 @@ impl App {
                         ui.label(RichText::new("Device and firmware messages appear here.").color(theme::TEXT30()));
                     }
                     for (n, t) in self.log.iter().rev().take(100) {
-                        ui.label(RichText::new(t).color(n.colors().0));
+                        ui.label(RichText::new(t).color(n.colours().0));
                     }
                 });
             });

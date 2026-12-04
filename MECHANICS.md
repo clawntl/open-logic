@@ -41,16 +41,17 @@ Glitch filter max width: 500 samples (`MAX_GLITCH_WIDTH`, app/utils/defaults.ts)
   primary-hover #8267D5, on-background-0 #FFFFFF, -10 #E0E0E0, -20 #909091, -30 #5C5C5D, positive #00994d,
   negative #f52a66, warning #fbd86f, stop #db4c39, selected-highlight #26A3D9.
 - Channel colours 0–7: #d4d4d4, #C79579, #FF6D7F, #FFB45B, #e8d836, #58c667, #53A9FD, #AF92FB.
-- Analyzer colours: #7EA0F8, #D881F7, #F69898, #75CACA, #D1B56E, #7ACB8C, #95A0B4, #ABA48B.
+- Analyser colours: #7EA0F8, #D881F7, #F69898, #75CACA, #D1B56E, #7ACB8C, #95A0B4, #ABA48B.
 - Range-measurement colours: #CD427E, #00994D, #2683D9, #DB4C39.
 - Main toolbar height 31 px; bottom bar 40 px; sidebar min width 300 px; sidebar tab strip 47 px, each tab 56 px tall.
 - Row label width 105 px + channel handle 53 px. Digital row min height 28 px, autosize max 200 px.
-- Analyzer bubbles 16 px tall with 4 px padding.
+- Analyser bubbles 16 px tall with 4 px padding.
 - Zoom limits: at most 25 px per sample, at least 20 samples on screen; zoom-to-fit margin 10 %.
 - Font: Roboto 13 px body (egui default proportional font used instead).
 
-## Analyzers
-Removed for now. The earlier code is at the git tag `with-analyzers` (it does not compile: eight files are missing).
+## Analysers
+45 of them (`src/analysers/`; listed in README.md). They replace the earlier code at the git tag
+`with-analyzers` (it does not compile: eight files are missing), from which parts were reused.
 
 ## Measurements
 Hover pulse readout (width, period, frequency, duty), timing marker pair (Δt), range measurement

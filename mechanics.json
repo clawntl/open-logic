@@ -25,8 +25,8 @@
     {"name": "min samples on screen", "group": "navigation", "value": 20, "source": "defaults.ts MIN_SAMPLES_ON_SCREEN"},
     {"name": "zoom to fit margin", "group": "navigation", "value": 0.1, "source": "defaults.ts ZOOM_FIT_MARGIN"},
     {"name": "marker snap distance", "group": "navigation", "value": 8, "unit": "px", "source": "defaults.ts TIMING_MARKER_SNAP_THRESHOLD"},
-    {"name": "background", "group": "colors", "value": "#1B1B1C", "source": "themes/builtin.ts background-10"},
-    {"name": "primary", "group": "colors", "value": "#775AD2", "source": "themes/builtin.ts primary"},
-    {"name": "channel colours", "group": "colors", "value": "#d4d4d4 #C79579 #FF6D7F #FFB45B #e8d836 #58c667 #53A9FD #AF92FB", "source": "themes/builtin.ts channel-legacy-0..7"}
+    {"name": "background", "group": "colours", "value": "#1B1B1C", "source": "themes/builtin.ts background-10"},
+    {"name": "primary", "group": "colours", "value": "#775AD2", "source": "themes/builtin.ts primary"},
+    {"name": "channel colours", "group": "colours", "value": "#d4d4d4 #C79579 #FF6D7F #FFB45B #e8d836 #58c667 #53A9FD #AF92FB", "source": "themes/builtin.ts channel-legacy-0..7"}
   ]
 }

@@ -1,7 +1,7 @@
 //! Open Logic — an open-source logic analyser app in Rust.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod analyzers;
+mod analysers;
 mod app;
 mod capture;
 mod devices;

@@ -9,8 +9,17 @@ Device & Firmware page and light/dark switch follow [CAN Bench](https://github.c
 - Timing markers, range measurements, pulse readout, save/open, CSV export
 - Demo device for trying it without hardware
 - Channels numbered 0–7 or 1–8
+- Workspaces: save and load capture settings, channel names and analysers
 - Updates itself from GitHub releases (asks GitHub at start; can be turned off)
-- Protocol analyzers are not included yet
+- 45 analysers, live while capturing; results on the graph, in a list and as CSV
+  - Serial: Async Serial, NMEA 0183 and Text, Modbus RTU, LIN, MIDI, DMX512, S.BUS
+  - I2C and SPI: I2C, SMBus, I2C EEPROM, I3C (with HDR-DDR, TSP and TSL), TM1637, SPI, SPI Flash (with dual, quad, QPI and DTR), Microwire EEPROM, SSI Encoder
+  - Buses: CAN, 1-Wire, USB, PS/2, MDIO, SD Card Command, HDLC, Parallel, HD44780
+  - Debug: JTAG, SWD
+  - Audio and Video: I2S and PCM, S/PDIF, HDMI CEC
+  - Lighting and Remotes: WS2812 LEDs, DALI, IR NEC, IR RC-5, IR RC-6, IR SIRC
+  - Sensors and Motors: DHT11 and DHT22, SENT, Wiegand, Quadrature, Step and Direction, PWM, PPM, DShot
+  - Line Codes: Manchester
 
 `cargo run --release`. On Windows the analyser needs the WinUSB driver.
 

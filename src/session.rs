@@ -29,7 +29,7 @@ pub struct Shared {
     pub capture: Capture,
     pub state: State,
     pub status: String,
-    /// Bumped whenever new data arrives (analyzers re-run when it changes).
+    /// Bumped whenever new data arrives (analysers re-run when it changes).
     pub generation: u64,
 }
 

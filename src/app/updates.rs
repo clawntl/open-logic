@@ -99,6 +99,7 @@ impl App {
                 update::Ev::QuitForInstaller => {
                     // the installer waits for this process to end, replaces it and starts the new one
                     self.runner.stop();
+                    self.remember_workspace();
                     std::process::exit(0);
                 }
                 update::Ev::Failed(e) => {

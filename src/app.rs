@@ -1,7 +1,8 @@
-mod analyzers;
+mod analysers;
 mod pages;
 mod sessions;
 mod updates;
+mod workspace;
 
 use crate::capture::{Capture, TriggerKind};
 use crate::devices::{self, Device, DeviceInfo};
@@ -37,7 +38,7 @@ impl Panel {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Capture,
-    Analyzers,
+    Analysers,
     Firmware,
 }
 
@@ -61,7 +62,7 @@ type OpenResult = Result<Box<dyn Device>, String>;
 struct RangeMeas {
     a: f64,
     b: f64,
-    color: usize,
+    colour: usize,
 }
 
 struct Screenshot {
@@ -92,7 +93,9 @@ pub struct App {
     hidden: Vec<bool>,
     /// Number shown for the first channel: 0 or 1.
     first_ch: usize,
-    analyzers: Vec<crate::analyzers::Instance>,
+    analysers: Vec<crate::analysers::Instance>,
+    /// How many results were exported, when that is done.
+    exporting: Option<Receiver<Result<u64, String>>>,
     upd: updates::Upd,
     logo: Option<egui::TextureHandle>,
     view_start: f64,
@@ -151,13 +154,14 @@ impl App {
             names: (0..8).map(|i| default_name(i, first_ch)).collect(),
             hidden: vec![false; 8],
             first_ch,
-            analyzers: Vec::new(),
+            analysers: Vec::new(),
+            exporting: None,
             upd: updates::Upd::load(),
             logo: None,
             view_start: 0.0,
             view_span: 400e-6,
             follow_live: false,
-            page: if arg("--firmware") { Page::Firmware } else if arg("--analyzers") { Page::Analyzers } else { Page::Capture },
+            page: if arg("--firmware") { Page::Firmware } else if arg("--analysers") { Page::Analysers } else { Page::Capture },
             opening: None,
             log: Vec::new(),
             panel: Panel::Device,
@@ -177,6 +181,7 @@ impl App {
             title: "Session 0".into(),
             closing: None,
         };
+        app.restore_workspace();
         if arg("--updates") {
             app.upd.window = true;
             app.check_update();
@@ -219,10 +224,16 @@ impl App {
         }
         let dev = self.device.take().unwrap();
         self.device_error = None;
+        // results of the capture before
+        for a in &mut self.analysers {
+            a.clear();
+        }
         match self.runner.start(dev, self.rate, self.mode()) {
             Ok(()) => {
+                self.remember_workspace();
                 self.follow_live = true;
                 self.saved = false;
+                self.decode_all();
                 self.markers = [None, None];
                 self.ranges.clear();
             }
@@ -312,7 +323,6 @@ impl App {
             }
             None => self.device = Some(d),
         }
-        self.decode_all();
     }
 
     fn stop_capture(&mut self) {
@@ -356,7 +366,7 @@ impl eframe::App for App {
         }
         self.poll_opening();
         self.poll_upd();
-        self.poll_analyzers();
+        self.poll_analysers();
         if self.opening.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -368,7 +378,7 @@ impl eframe::App for App {
         self.close_question(&ctx);
         if self.page != Page::Capture {
             match self.page {
-                Page::Analyzers => self.analyzers_page(ui),
+                Page::Analysers => self.analysers_page(ui),
                 _ => self.firmware_page(ui),
             }
             self.show_toast(&ctx);
@@ -405,6 +415,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.runner.stop();
+        self.remember_workspace();
     }
 }
 
@@ -581,6 +592,8 @@ impl App {
             }
         }
         ui.separator();
+        self.workspace_menu(ui);
+        ui.separator();
         if ui.button("Export raw data (CSV)…").clicked() {
             ui.close();
             if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("digital.csv").save_file() {
@@ -604,16 +617,16 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 let g = self.runner.shared.lock().unwrap();
-                let (color, text) = match &g.state {
+                let (colour, text) = match &g.state {
                     State::Running { waiting_for_trigger: true } => (theme::WARNING(), g.status.clone()),
                     State::Running { .. } => (theme::POSITIVE(), g.status.clone()),
                     State::Failed(e) => (theme::NEGATIVE(), e.clone()),
                     State::Done => (theme::TEXT20(), g.status.clone()),
                     State::Idle => (theme::TEXT20(), format!("{} of data", format::time(g.capture.duration_s()))),
                 };
-                ui.label(egui::RichText::new(text).color(color));
+                ui.label(egui::RichText::new(text).color(colour));
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.0, color);
+                ui.painter().circle_filled(r.center(), 4.0, colour);
             });
         });
     }
@@ -812,7 +825,7 @@ impl App {
             egui::Frame::new().fill(theme::CARD()).stroke(Stroke::new(1.0, theme::CARD_STROKE())).corner_radius(8).inner_margin(10).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(r, 2, theme::RANGE[m.color % 4]);
+                    ui.painter().rect_filled(r, 2, theme::RANGE[m.colour % 4]);
                     ui.label(egui::RichText::new(format!("Δt = {}", format::time(b - a))).strong().color(theme::TEXT0()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("x").clicked() {
@@ -932,7 +945,7 @@ impl App {
             if let (Some(a), Some(p)) = (self.drag_range.take(), resp.interact_pointer_pos()) {
                 let b = to_t(p.x);
                 if (to_x(b) - to_x(a)).abs() > 3.0 {
-                    self.ranges.push(RangeMeas { a, b, color: self.ranges.len() });
+                    self.ranges.push(RangeMeas { a, b, colour: self.ranges.len() });
                     self.panel = Panel::Measurements;
                     self.sidebar_open = true;
                 }
@@ -1014,7 +1027,17 @@ impl App {
             if cap.trigger.is_some() && matches!(self.mode(), Mode::Trigger { ch: tc, .. } if tc == ch) {
                 painter.text(pos2(wave_left - 8.0, r.center().y), Align2::RIGHT_CENTER, "T", FontId::proportional(12.0), theme::WARNING());
             }
-            let wy_top = r.top() + 8.0;
+            let mut wy_top = r.top() + 8.0;
+            // Analyser results: a strip above the waveform for each analyser that has any here.
+            for a in &self.analysers {
+                let found = a.results();
+                if !a.on_graph || wy_top + analysers::STRIP + 10.0 > r.bottom() - 8.0 || ch > 63 || found.channels >> ch & 1 == 0 {
+                    continue;
+                }
+                let strip = Rect::from_min_max(pos2(wave_left, wy_top - 4.0), pos2(full.right(), wy_top - 4.0 + analysers::STRIP));
+                analysers::draw_frames(&wave_painter, &found.frames, a.display, ch, cap, (s0, s1), strip, &to_x);
+                wy_top += analysers::STRIP;
+            }
             let wy_bot = r.bottom() - 8.0;
             if !cap.is_empty() && s1 > s0 {
                 draw_digital(&wave_painter, cap, ch, s0, s1, wave_left, wave_w, v0, span, wy_top, wy_bot, col);
@@ -1038,29 +1061,29 @@ impl App {
             painter.text(wave_rect.center(), Align2::CENTER_CENTER, "All channels are hidden", FontId::proportional(14.0), theme::TEXT30());
         }
         // Range measurements.
-        let mut all_ranges: Vec<(f64, f64, usize)> = self.ranges.iter().map(|m| (m.a, m.b, m.color)).collect();
+        let mut all_ranges: Vec<(f64, f64, usize)> = self.ranges.iter().map(|m| (m.a, m.b, m.colour)).collect();
         if let (Some(a), Some(p)) = (self.drag_range, hover) {
             all_ranges.push((a, to_t(p.x), self.ranges.len()));
         }
         for (a, b, c) in all_ranges {
             let (x0, x1) = (to_x(a.min(b)), to_x(a.max(b)));
-            let color = theme::RANGE[c % 4];
-            wave_painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, wave_rect.y_range()), 0, color.gamma_multiply(0.15));
-            wave_painter.vline(x0, wave_rect.y_range(), Stroke::new(1.0, color));
-            wave_painter.vline(x1, wave_rect.y_range(), Stroke::new(1.0, color));
+            let colour = theme::RANGE[c % 4];
+            wave_painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, wave_rect.y_range()), 0, colour.gamma_multiply(0.15));
+            wave_painter.vline(x0, wave_rect.y_range(), Stroke::new(1.0, colour));
+            wave_painter.vline(x1, wave_rect.y_range(), Stroke::new(1.0, colour));
             let galley = wave_painter.layout_no_wrap(format::time((b - a).abs()), FontId::proportional(11.0), Color32::WHITE);
             let br = Rect::from_center_size(pos2((x0 + x1) / 2.0, wave_rect.top() + 12.0), galley.size() + vec2(10.0, 4.0));
-            wave_painter.rect_filled(br, 3, color);
+            wave_painter.rect_filled(br, 3, colour);
             wave_painter.galley(br.min + vec2(5.0, 2.0), galley, Color32::WHITE);
         }
         // Timing markers.
         for (i, m) in self.markers.iter().enumerate() {
             if let Some(t) = m {
                 let x = to_x(*t);
-                let color = if i == 0 { theme::HIGHLIGHT() } else { theme::RANGE[0] };
-                wave_painter.vline(x, ruler.top()..=full.bottom(), Stroke::new(1.5, color));
+                let colour = if i == 0 { theme::HIGHLIGHT() } else { theme::RANGE[0] };
+                wave_painter.vline(x, ruler.top()..=full.bottom(), Stroke::new(1.5, colour));
                 let head = Rect::from_min_size(pos2(x - 12.0, ruler.bottom() - 16.0), vec2(24.0, 14.0));
-                wave_painter.rect_filled(head, 3, color);
+                wave_painter.rect_filled(head, 3, colour);
                 wave_painter.text(head.center(), Align2::CENTER_CENTER, if i == 0 { "A1" } else { "A2" }, FontId::proportional(10.0), Color32::WHITE);
             }
         }

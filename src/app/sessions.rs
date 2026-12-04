@@ -2,7 +2,7 @@
 //! settings are shared.
 
 use super::{App, RangeMeas};
-use crate::analyzers::Instance;
+use crate::analysers::Instance;
 use crate::capture::Capture;
 use crate::session::Runner;
 use crate::theme;
@@ -22,7 +22,7 @@ pub(super) struct Session {
     notes: String,
     file_path: Option<PathBuf>,
     saved: bool,
-    analyzers: Vec<Instance>,
+    analysers: Vec<Instance>,
 }
 
 impl Session {
@@ -40,7 +40,7 @@ impl Session {
             notes: String::new(),
             file_path: None,
             saved: true,
-            analyzers: Vec::new(),
+            analysers: Vec::new(),
         }
     }
     fn label(title: &str, file: &Option<PathBuf>) -> String {
@@ -63,7 +63,7 @@ impl App {
         swap(&mut s.notes, &mut self.notes);
         swap(&mut s.file_path, &mut self.file_path);
         swap(&mut s.saved, &mut self.saved);
-        swap(&mut s.analyzers, &mut self.analyzers);
+        swap(&mut s.analysers, &mut self.analysers);
     }
 
     /// A capture belongs to the session on screen, so that one stays while it runs or starts.
@@ -92,8 +92,9 @@ impl App {
         if self.sessions_locked() {
             return;
         }
-        // the same wiring, most likely: keep the channel names
-        let s = Session::empty(format!("Session {}", self.next_session), self.names.clone());
+        // the same wiring, most likely: keep the channel names and analysers
+        let mut s = Session::empty(format!("Session {}", self.next_session), self.names.clone());
+        s.analysers = self.analysers.iter().map(|a| a.copy()).collect();
         self.next_session += 1;
         self.sessions.push(s);
         self.show_session(self.sessions.len() - 1);
@@ -132,8 +133,8 @@ impl App {
                         ui.painter().rect_filled(rect, 0, theme::BG30());
                     }
                     let room = egui::Rect::from_min_max(rect.min, rect.max - vec2(if many { 30.0 } else { 8.0 }, 0.0));
-                    let color = if on { theme::TEXT0() } else { theme::TEXT20() };
-                    ui.painter().with_clip_rect(room.intersect(ui.clip_rect())).text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, &name, FontId::proportional(13.0), color);
+                    let colour = if on { theme::TEXT0() } else { theme::TEXT20() };
+                    ui.painter().with_clip_rect(room.intersect(ui.clip_rect())).text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, &name, FontId::proportional(13.0), colour);
                     if resp.clicked() {
                         show = Some(i);
                     }
@@ -233,11 +234,13 @@ mod tests {
     fn tabs() {
         let mut a = app();
         a.notes = "first".into();
+        a.analysers.push(Instance::new(crate::analysers::KINDS.iter().find(|k| k.name == "I2C").unwrap()));
         let len = 4;
         a.runner.shared.lock().unwrap().capture.push_raw(&[0, 1, 1, 0], 1);
         // the + after one 150 wide tab
         click(&mut a, egui::pos2(172.0, 20.0));
         assert_eq!((a.sessions.len(), a.active, a.title.as_str()), (2, 1, "Session 1"));
+        assert_eq!(a.analysers[0].name, "I2C");
         assert!(a.notes.is_empty() && a.runner.shared.lock().unwrap().capture.is_empty());
         a.notes = "second".into();
         // back to the first
