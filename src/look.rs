@@ -5,8 +5,8 @@
 
 use std::ops::RangeInclusive;
 
-use tidy_ui::egui::{self, Color32, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
-use tidy_ui::{Glyph, Theme, size, theme};
+use tidy_ui::egui::{self, pos2, vec2, Color32, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
+use tidy_ui::{size, theme, Glyph, Theme};
 
 /// What a word, a note or a line of a log is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,6 @@ impl Tone {
         }
     }
 }
-
 
 /// A line of text in the colour of its meaning.
 pub fn text(ui: &mut Ui, text: &str, tone: Tone) -> Response {
@@ -496,10 +495,7 @@ pub fn menu(ui: &mut Ui, name: &str, width: f32, add: impl FnOnce(&mut Ui) -> bo
 /// The frame of a [`menu`]: almost nothing shows through, for text over text.
 pub fn menu_frame(ctx: &egui::Context) -> egui::Frame {
     let t = Theme::of(ctx);
-    Theme { see_through: 0.15 * t.see_through, ..t }
-        .glass_frame()
-        .corner_radius(size::GROOVE_RADIUS)
-        .inner_margin(egui::Margin::same(size::GROOVE_MARGIN))
+    Theme { see_through: 0.15 * t.see_through, ..t }.glass_frame().corner_radius(size::GROOVE_RADIUS).inner_margin(egui::Margin::same(size::GROOVE_MARGIN))
 }
 
 /// One thing to do in a [`menu`].
@@ -658,23 +654,23 @@ pub fn running_row(ui: &mut Ui, id: usize, on: &mut bool, name: &str, detail: &s
 
 /// A name with a line about it below, and a word at the right of each. Fills the rest of a [`table_row`].
 pub fn two_lines(ui: &mut Ui, name: &str, detail: &str, detail_tone: Tone, note: (&str, &str), selected: bool) {
-        let t = Theme::of(ui.ctx());
-        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        let line = |x: f32, right: bool, y: f32, text: &str, font: egui::FontId, ink: Color32, room: f32| {
-            let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, ink);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
-            let g = ui.fonts_mut(|f| f.layout_job(job));
-            let left = if right { x - g.size().x } else { x };
-            let width = g.size().x;
-            ui.painter().galley(pos2(left, y - g.size().y / 2.0), g, ink);
-            width
-        };
-        let (top, low) = (rect.center().y - 8.0, rect.center().y + 9.0);
-        let (small, body) = (theme::regular(size::SMALL), theme::regular(size::BODY));
-        let taken = line(rect.right(), true, top, note.0, small.clone(), t.dim, 90.0);
-        line(rect.left(), false, top, name, body, if selected { t.accent } else { t.text }, rect.width() - taken - 8.0);
-        let taken = line(rect.right(), true, low, note.1, small.clone(), t.dim, 90.0);
-        line(rect.left(), false, low, detail, small, detail_tone.ink(&t), rect.width() - taken - 8.0);
+    let t = Theme::of(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let line = |x: f32, right: bool, y: f32, text: &str, font: egui::FontId, ink: Color32, room: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+        let g = ui.fonts_mut(|f| f.layout_job(job));
+        let left = if right { x - g.size().x } else { x };
+        let width = g.size().x;
+        ui.painter().galley(pos2(left, y - g.size().y / 2.0), g, ink);
+        width
+    };
+    let (top, low) = (rect.center().y - 8.0, rect.center().y + 9.0);
+    let (small, body) = (theme::regular(size::SMALL), theme::regular(size::BODY));
+    let taken = line(rect.right(), true, top, note.0, small.clone(), t.dim, 90.0);
+    line(rect.left(), false, top, name, body, if selected { t.accent } else { t.text }, rect.width() - taken - 8.0);
+    let taken = line(rect.right(), true, low, note.1, small.clone(), t.dim, 90.0);
+    line(rect.left(), false, low, detail, small, detail_tone.ink(&t), rect.width() - taken - 8.0);
 }
 
 /// A number to read from afar: large, with its unit small after it.
@@ -835,4 +831,52 @@ pub fn toast(ctx: &egui::Context, message: &str) {
     area.show(ctx, |ui| {
         floating(ctx).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| text(ui, message, Tone::Plain));
     });
+}
+
+/// A key of a keyboard to pick from, raised like the one it stands for. Blue is the one there is now.
+pub fn key(ui: &mut Ui, text: &str, chosen: bool) -> Response {
+    let t = Theme::of(ui.ctx());
+    let (fill, ink) = if chosen { (t.primary, t.on_primary) } else { (t.control, t.text) };
+    let text = RichText::new(text).font(theme::regular(size::BODY)).color(ink);
+    ui.add(egui::Button::new(text).fill(fill).min_size(vec2(44.0, 30.0)))
+}
+
+/// A card that fills the rest of its room.
+pub fn sheet<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Theme::of(ui.ctx());
+    let frame = egui::Frame::NONE.fill(t.card).stroke(Stroke::new(1.0, t.border)).corner_radius(size::CARD_RADIUS).inner_margin(egui::Margin::symmetric(14, 10));
+    frame
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            add(ui)
+        })
+        .inner
+}
+
+/// The rest of the room in two parts next to each other. Each is a place of its own to fill.
+pub fn halves(ui: &mut Ui, left: f32, gap: f32) -> (Ui, Ui) {
+    let area = ui.available_rect_before_wrap();
+    let split = area.left() + left;
+    let a = ui.new_child(egui::UiBuilder::new().id_salt("left").max_rect(area.with_max_x(split)));
+    let b = ui.new_child(egui::UiBuilder::new().id_salt("right").max_rect(area.with_min_x(split + gap)));
+    ui.advance_cursor_after_rect(area);
+    (a, b)
+}
+
+/// A page's content that scrolls when there is more than fits, clear of the bar.
+pub fn scroll<R>(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt(egui::IdSalt::new(id))
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - 8.0);
+            add(ui)
+        })
+        .inner
+}
+
+/// A sunken list that fills its room and scrolls.
+pub fn well_list<R>(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let height = ui.available_height() - 2.0 * f32::from(size::GROOVE_MARGIN);
+    tidy_ui::groove(ui, |ui| egui::ScrollArea::vertical().id_salt(egui::IdSalt::new(id)).max_height(height).show(ui, add).inner).inner
 }
