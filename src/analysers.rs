@@ -5,6 +5,7 @@
 //! runs it waits for more signal (see [`Signal`]), so results appear as they happen.
 
 use crate::session::Shared;
+use eframe::egui;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -470,15 +471,10 @@ impl Instance {
     }
     /// Settings editor; true when something changed. `names` are the channel names.
     pub fn settings_ui(&mut self, ui: &mut egui::Ui, names: &[String]) -> bool {
-        egui::Grid::new("settings")
-            .num_columns(2)
-            .spacing([16.0, 5.0])
-            .show(ui, |ui| {
-                let mut f = Fields::Ui { ui, names, changed: false };
-                self.analyser.fields(&mut f);
-                matches!(f, Fields::Ui { changed: true, .. })
-            })
-            .inner
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut f = Fields::Ui { ui, names, changed: false };
+        self.analyser.fields(&mut f);
+        matches!(f, Fields::Ui { changed: true, .. })
     }
     pub fn results(&self) -> MutexGuard<'_, Results> {
         self.results.lock().unwrap()

@@ -1,14 +1,15 @@
-//! Session tabs. Each session has its own capture, names, markers and notes; the device and its
+//! Sessions. Each session has its own capture, names, markers and notes; the device and its
 //! settings are shared.
 
-use super::{App, RangeMeas};
+use super::{App, Page, RangeMeas};
 use crate::analysers::Instance;
 use crate::capture::Capture;
 use crate::session::Runner;
-use crate::theme;
-use egui::{vec2, Align2, FontId, RichText, Sense, Stroke, Ui};
+use crate::look::{self, Mark};
+use eframe::egui::{self, vec2, Rect, Ui};
 use std::mem::swap;
 use std::path::PathBuf;
+use tidy_ui::{Button, Row};
 
 pub(super) struct Session {
     title: String,
@@ -21,7 +22,7 @@ pub(super) struct Session {
     ranges: Vec<RangeMeas>,
     notes: String,
     file_path: Option<PathBuf>,
-    saved: bool,
+    pub(super) saved: bool,
     analysers: Vec<Instance>,
 }
 
@@ -113,55 +114,57 @@ impl App {
         self.session_changed();
     }
 
-    pub(super) fn session_tabs(&mut self, ui: &mut Ui) {
+    /// What the session on screen is called.
+    pub(super) fn session_name(&self) -> String {
+        Session::label(&self.title, &self.file_path)
+    }
+
+    /// The sessions, below the list of pages. Says where the lines and the button for a new one are.
+    pub(super) fn session_list(&mut self, ui: &mut Ui) -> (Vec<Rect>, Rect) {
         let locked = self.sessions_locked();
         let many = self.sessions.len() > 1;
-        let (mut show, mut close, mut add) = (None, None, false);
-        let max = (ui.available_width() - 320.0).max(150.0);
-        egui::ScrollArea::horizontal().max_width(max).auto_shrink([true, false]).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
+        let (mut show, mut close) = (None, None);
+        let mut places = Vec::new();
+        let add = ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            tidy_ui::caption(ui, "Sessions");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!locked, |ui| look::mark(ui, Mark::Plus, "New session")).inner
+            })
+        });
+        let add = add.inner.inner;
+        let height = ui.available_height() - 2.0 * f32::from(tidy_ui::size::GROOVE_MARGIN);
+        tidy_ui::groove(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("sessions").max_height(height).show(ui, |ui| {
                 for i in 0..self.sessions.len() {
                     let on = i == self.active;
                     let s = &self.sessions[i];
-                    let name = if on { Session::label(&self.title, &self.file_path) } else { Session::label(&s.title, &s.file_path) };
-                    let (rect, resp) = ui.allocate_exact_size(vec2(150.0, theme::BOTTOM_BAR_H), Sense::click());
-                    if on {
-                        ui.painter().rect_filled(rect, 0, theme::BG10());
-                        ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(2.0, theme::PRIMARY()));
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, 0, theme::BG30());
-                    }
-                    let room = egui::Rect::from_min_max(rect.min, rect.max - vec2(if many { 30.0 } else { 8.0 }, 0.0));
-                    let colour = if on { theme::TEXT0() } else { theme::TEXT20() };
-                    ui.painter().with_clip_rect(room.intersect(ui.clip_rect())).text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, &name, FontId::proportional(13.0), colour);
-                    if resp.clicked() {
+                    let name = if on { self.session_name() } else { Session::label(&s.title, &s.file_path) };
+                    let saved = if on { self.saved } else { s.saved };
+                    // room for the cross
+                    let row = Row { name: &name, note: if many { "     " } else { "" }, selected: on, ..Row::default() };
+                    let line = ui.add_enabled_ui(on || !locked, |ui| tidy_ui::list_row(ui, row)).inner;
+                    places.push(line.rect);
+                    if line.clicked() {
                         show = Some(i);
                     }
-                    if !on && locked {
-                        resp.on_hover_text("Stop the capture first");
-                    } else {
-                        resp.on_hover_text(name);
-                    }
                     if many {
-                        let x = egui::Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(18.0, 18.0));
-                        let r = ui.interact(x, ui.scope_id().with(("close", i)), Sense::click());
-                        let c = if r.hovered() { theme::TEXT0() } else { theme::TEXT30() };
-                        let (o, s) = (x.center(), Stroke::new(1.5, c));
-                        ui.painter().line_segment([o - vec2(4.0, 4.0), o + vec2(4.0, 4.0)], s);
-                        ui.painter().line_segment([o + vec2(-4.0, 4.0), o + vec2(4.0, -4.0)], s);
-                        if r.on_hover_text(if locked { "Stop the capture first" } else { "Close session" }).clicked() {
+                        let at = Rect::from_center_size(line.rect.right_center() - vec2(17.0, 0.0), vec2(22.0, 22.0));
+                        let cross = ui.new_child(egui::UiBuilder::new().id_salt(("close", i)).max_rect(at));
+                        let mut cross = cross;
+                        if locked {
+                            cross.disable();
+                        }
+                        if look::mark(&mut cross, Mark::Close, &format!("Close {name}")).clicked() {
                             close = Some(i);
                         }
                     }
+                    line.on_hover_text(if saved { name } else { format!("{name}, not saved") }).on_disabled_hover_text("Stop the capture first");
                 }
             });
         });
-        let b = ui.add_enabled(!locked, egui::Button::new(RichText::new("+").size(16.0)).frame(false).min_size(vec2(32.0, 32.0)));
-        if b.on_hover_text("New session").on_disabled_hover_text("Stop the capture first").clicked() {
-            add = true;
-        }
-        if add {
+        if add.clicked() {
             self.new_session();
         } else if let Some(i) = close.filter(|_| !locked) {
             let saved = if i == self.active { self.saved } else { self.sessions[i].saved };
@@ -172,28 +175,31 @@ impl App {
             }
         } else if let Some(i) = show {
             self.show_session(i);
+            // its capture is what one wants to see
+            if self.page != Page::Analysers {
+                self.page = Page::Capture;
+            }
         }
+        (places, add.rect)
     }
 
     /// Asks before an unsaved session is closed.
-    pub(super) fn close_question(&mut self, ctx: &egui::Context) {
+    pub(super) fn close_question(&mut self, ui: &Ui) {
         let Some(i) = self.closing else { return };
-        let m = egui::Modal::new(egui::Id::unique("close-session")).show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.label(RichText::new("Close this session?").strong().size(16.0));
-            ui.label("Its capture and notes are not saved.");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Close without saving").clicked() {
+        let mut open = true;
+        let done = tidy_ui::dialog(ui, "Close this session?", 340.0, &mut open, |ui| {
+            tidy_ui::note(ui, "Its capture and notes are not saved.");
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close = look::danger(ui, true, "Close without saving").clicked();
+                if close {
                     self.close_session(i);
-                    self.closing = None;
                 }
-                if ui.button("Cancel").clicked() {
-                    self.closing = None;
-                }
-            });
+                close | tidy_ui::button(ui, "Cancel", Button::Normal).clicked()
+            })
+            .inner
         });
-        if m.should_close() {
+        if !open || done == Some(true) {
             self.closing = None;
         }
     }
@@ -204,22 +210,30 @@ mod tests {
     use super::*;
 
     fn app() -> App {
-        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        // a screenshot path: no update check
-        App::new(&cc, Some(PathBuf::from("unused.png")))
+        App::new(&egui::Context::default(), Vec::new(), false, Default::default())
     }
-    fn click(app: &mut App, pos: egui::Pos2) {
+    /// Shows the list, and clicks where `at` says.
+    fn click(app: &mut App, at: impl Fn(&(Vec<Rect>, Rect)) -> egui::Pos2) {
         let ctx = app.ctx.clone();
-        for down in [None, Some(true), Some(false)] {
-            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, theme::BOTTOM_BAR_H))), ..Default::default() };
+        tidy_ui::theme::install(&ctx);
+        let mut pos = egui::Pos2::ZERO;
+        for down in [None, None, Some(true), Some(false)] {
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 600.0))), ..Default::default() };
             input.events.push(egui::Event::PointerMoved(pos));
             if let Some(pressed) = down {
                 input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
             }
-            let _ = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::no_frame().show(ui, |ui| app.bottom_bar(ui));
+            let mut places = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| places = Some(app.session_list(ui)));
             });
+            // nobody draws it
+            out.textures_delta.clear();
+            pos = at(&places.unwrap());
         }
+    }
+    fn cross(r: &Rect) -> egui::Pos2 {
+        r.right_center() - vec2(17.0, 0.0)
     }
 
     #[test]
@@ -237,23 +251,22 @@ mod tests {
         a.analysers.push(Instance::new(crate::analysers::KINDS.iter().find(|k| k.name == "I2C").unwrap()));
         let len = 4;
         a.runner.shared.lock().unwrap().capture.push_raw(&[0, 1, 1, 0], 1);
-        // the + after one 150 wide tab
-        click(&mut a, egui::pos2(172.0, 20.0));
+        click(&mut a, |p| p.1.center());
         assert_eq!((a.sessions.len(), a.active, a.title.as_str()), (2, 1, "Session 1"));
         assert_eq!(a.analysers[0].name, "I2C");
         assert!(a.notes.is_empty() && a.runner.shared.lock().unwrap().capture.is_empty());
         a.notes = "second".into();
         // back to the first
-        click(&mut a, egui::pos2(40.0, 20.0));
+        click(&mut a, |p| p.0[0].left_center() + vec2(30.0, 0.0));
         assert_eq!((a.active, a.title.as_str(), a.notes.as_str()), (0, "Session 0", "first"));
         assert_eq!(a.runner.shared.lock().unwrap().capture.end, len);
         // closing an unsaved one asks
         a.saved = false;
-        click(&mut a, egui::pos2(134.0, 20.0));
+        click(&mut a, |p| cross(&p.0[0]));
         assert_eq!((a.sessions.len(), a.closing), (2, Some(0)));
         a.closing = None;
         a.saved = true;
-        click(&mut a, egui::pos2(134.0, 20.0));
+        click(&mut a, |p| cross(&p.0[0]));
         assert_eq!((a.sessions.len(), a.active, a.title.as_str(), a.notes.as_str()), (1, 0, "Session 1", "second"));
     }
 

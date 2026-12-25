@@ -12,8 +12,17 @@ pub fn rate(hz: u64) -> String {
     }
 }
 
-/// Time with a unit and about 4 significant digits.
+/// Time with a unit and about 4 significant digits, for how long something is.
 pub fn time(s: f64) -> String {
+    with_unit(s, 4)
+}
+
+/// Time with a unit, exact enough to tell neighbours apart, for when something is.
+pub fn moment(s: f64) -> String {
+    with_unit(s, 7)
+}
+
+fn with_unit(s: f64, digits: i32) -> String {
     let a = s.abs();
     let (v, u) = if a == 0.0 {
         return "0 s".into();
@@ -26,7 +35,7 @@ pub fn time(s: f64) -> String {
     } else {
         (s * 1e9, "ns")
     };
-    format!("{} {u}", trim(v, 4))
+    format!("{} {u}", trim(v, digits))
 }
 
 pub fn freq(hz: f64) -> String {

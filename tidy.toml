@@ -1,0 +1,29 @@
+# What tidy-kit's `tidy-pack` needs to make Open Logic's release files. Every key is explained in
+# crates/tidy-pack/src/config.rs of https://github.com/clawntl/tidy-kit.
+name = "Open Logic"
+program = "open-logic"
+description = "Logic analyser for FX2 8-channel analysers"
+publisher = "clawntl"
+homepage = "https://github.com/clawntl/open-logic"
+license = "AGPL-3.0-or-later"
+license_file = "LICENSE"
+files = ["README.md", "CHANGELOG.md"]
+
+[windows]
+# Never change it: updates find the installed version by it.
+id = "OpenLogic"
+icon = "packaging/windows/open-logic.ico"
+running = ["OpenLogic.Running"]
+# No `folders`: the user's workspaces are in %APPDATA%\OpenLogic, and removing the app leaves them there.
+# The installer of versions up to 0.1.0.
+inno = "{5B0E7C64-2F19-4D83-A6B5-10C1A9D4E7F2}"
+
+[linux]
+icon = "packaging/linux/open-logic.svg"
+categories = ["Development", "Electronics", "Engineering"]
+keywords = ["logic", "analyser", "analyzer", "FX2"]
+rules = "packaging/linux/60-open-logic.rules"
+
+[macos]
+bundle = "io.github.open-logic"
+icon = "packaging/macos/open-logic.icns"

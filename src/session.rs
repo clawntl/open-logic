@@ -60,7 +60,7 @@ impl Runner {
             let mut s = self.shared.lock().unwrap();
             s.capture = Capture::new(rate, nch);
             s.state = State::Running { waiting_for_trigger: matches!(mode, Mode::Trigger { .. }) };
-            s.status = "Starting…".into();
+            s.status = "Starting\u{2026}".into();
             s.generation += 1;
         }
         let (tx, rx) = channel();
@@ -131,7 +131,7 @@ fn run(
                         if end - start > keep + keep / 10 {
                             s.capture.trim_before(end - keep);
                         }
-                        s.status = format!("Looping — {:.2} s in buffer", s.capture.duration_s());
+                        s.status = format!("Looping, the last {:.2} s", s.capture.duration_s());
                     }
                     Mode::Timer { duration_s } => {
                         let want = secs(duration_s).max(1);
@@ -152,14 +152,14 @@ fn run(
                                 if end - start > keep * 2 {
                                     s.capture.trim_before(end - keep);
                                 }
-                                s.status = "Waiting for trigger…".into();
+                                s.status = "Waiting for the trigger".into();
                             }
                         }
                         if let Some(t) = s.capture.trigger {
                             let pre = t.saturating_sub(secs(pre_s));
                             s.capture.trim_before(pre);
                             let stop_at = t + secs(after_s).max(1);
-                            s.status = "Triggered — recording".into();
+                            s.status = "Triggered, recording".into();
                             if end >= stop_at {
                                 s.capture.end = stop_at;
                                 finished = true;

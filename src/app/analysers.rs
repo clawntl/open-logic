@@ -1,16 +1,20 @@
-//! Analysers page.
+//! Analysers page: what an analyser found at the left, how it reads the signals at the right.
 
-use super::pages::{banner, card, chip};
-use super::{App, Note};
-use super::Page;
-use crate::analysers::{csv, Display, Frame, Instance, Results, CSV_HEAD, KINDS};
+use super::App;
+use crate::analysers::{csv, Display, Frame, Instance, Kind, Results, CSV_HEAD, KINDS};
 use crate::capture::Capture;
-use crate::{format, theme};
-use egui::{pos2, Align2, Color32, FontId, Rect, RichText};
+use crate::look::{self, Tone};
+use crate::{format, ink};
+use eframe::egui::{self, pos2, vec2, Align2, Rect, Role, Sense, Ui, WidgetInfo};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
+use tidy_ui::theme::{regular, semibold};
+use tidy_ui::{size, Button, Glyph, Row, Theme};
+
+/// Width of the column with the analysers and their settings.
+const SIDE: f32 = 330.0;
 
 impl App {
     /// Decode from the start: another capture.
@@ -34,19 +38,13 @@ impl App {
         }
     }
 
-    fn add_menu(&mut self, ui: &mut egui::Ui) {
-        for group in KINDS.chunk_by(|a, b| a.group == b.group) {
-            ui.menu_button(group[0].group, |ui| {
-                for k in group {
-                    if ui.button(k.name).clicked() {
-                        ui.close();
-                        self.analysers.push(Instance::new(k));
-                        let n = self.analysers.len();
-                        self.decode(n - 1..n);
-                    }
-                }
-            });
-        }
+    pub(super) fn add_analyser(&mut self, kind: &Kind) {
+        self.analysers.push(Instance::new(kind));
+        let n = self.analysers.len();
+        self.chosen = n - 1;
+        self.adding = false;
+        self.find.clear();
+        self.decode(n - 1..n);
     }
 
     /// Write the results to a file on a thread: there can be millions.
@@ -61,7 +59,7 @@ impl App {
         self.exporting = Some(rx);
     }
 
-    fn poll_export(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_export(&mut self, ctx: &egui::Context) {
         let Some(r) = self.exporting.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
         self.exporting = None;
         self.toast(ctx, match r {
@@ -70,96 +68,217 @@ impl App {
         });
     }
 
-    pub(super) fn analysers_page(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG10()).inner_margin(12)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Analysers").strong().size(17.0).color(theme::ACCENT()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button("+  Add analyser", |ui| self.add_menu(ui));
+    pub(super) fn analysers_page(&mut self, ui: &mut Ui) {
+        self.chosen = self.chosen.min(self.analysers.len().saturating_sub(1));
+        let choosing = self.adding || self.analysers.is_empty();
+        let hint = if choosing { "Choose what goes over the wires. It reads the capture there is, and those that follow." } else { "What goes over the wires, in words and numbers. Click a result to see it in the graph." };
+        let (mut remove, mut save) = (false, false);
+        tidy_ui::heading_with(ui, "Analysers", hint, |ui| {
+            if choosing {
+                if !self.analysers.is_empty() && tidy_ui::button(ui, "Cancel", Button::Normal).clicked() {
+                    self.adding = false;
+                }
+                let field = tidy_ui::search(ui, &mut self.find, "Name", 220.0);
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(k) = KINDS.iter().find(|k| fits(k, &self.find)) {
+                        self.add_analyser(k);
+                    }
+                }
+                return;
+            }
+            let any = !self.analysers[self.chosen].results().frames.is_empty();
+            save = tidy_ui::button_enabled(ui, any && self.exporting.is_none(), "Export as CSV\u{2026}", Button::Normal).clicked();
+            let a = &mut self.analysers[self.chosen];
+            let ways = Display::ALL.map(|d| (d, d.label()));
+            tidy_ui::segments(ui, &mut a.display, &ways);
+        });
+        if choosing {
+            return self.chooser(ui);
+        }
+        let area = ui.available_rect_before_wrap();
+        let split = area.right() - SIDE;
+        let left = &mut ui.new_child(egui::UiBuilder::new().id_salt("results").max_rect(area.with_max_x(split - 14.0)));
+        self.results(left, self.chosen);
+        let right = &mut ui.new_child(egui::UiBuilder::new().id_salt("settings").max_rect(area.with_min_x(split)));
+        egui::ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(right, |ui| {
+            // clear of the bar
+            ui.set_max_width(ui.available_width() - 6.0);
+            tidy_ui::groove(ui, |ui| {
+                for (i, a) in self.analysers.iter().enumerate() {
+                    let note = summary(&a.results());
+                    if tidy_ui::list_row(ui, Row { name: &a.name, note: &note, selected: i == self.chosen, ..Default::default() }).clicked() {
+                        self.chosen = i;
+                    }
+                }
+            });
+            if tidy_ui::wide_button(ui, Glyph::Plus, "Add an analyser", Button::Normal).clicked() {
+                self.adding = true;
+            }
+            ui.add_space(8.0);
+            let a = &mut self.analysers[self.chosen];
+            let mut changed = false;
+            let name = a.name.clone();
+            tidy_ui::card(ui, Some(&name), |ui| {
+                ui.push_id(self.chosen, |ui| changed = a.settings_ui(ui, &self.names));
+                tidy_ui::rule(ui);
+                tidy_ui::row(ui, "Show in the graph", "", |ui| tidy_ui::switch(ui, "Show in the graph", &mut a.on_graph));
+                tidy_ui::rule(ui);
+                tidy_ui::row(ui, "", "", |ui| remove = tidy_ui::button(ui, "Remove", Button::Normal).clicked());
+            });
+            if changed {
+                self.decode(self.chosen..self.chosen + 1);
+            }
+        });
+        ui.advance_cursor_after_rect(area);
+        if save {
+            let (rate, reference) = self.times();
+            self.export_results(self.chosen, rate, reference);
+        }
+        if remove {
+            self.analysers.remove(self.chosen);
+        }
+    }
+
+    /// Every analyser there is, by what it is for.
+    fn chooser(&mut self, ui: &mut Ui) {
+        let mut picked = None;
+        egui::ScrollArea::vertical().id_salt("chooser").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - 8.0);
+            let mut none = true;
+            for group in KINDS.chunk_by(|a, b| a.group == b.group) {
+                let found: Vec<&Kind> = group.iter().filter(|k| fits(k, &self.find)).collect();
+                if found.is_empty() {
+                    continue;
+                }
+                none = false;
+                tidy_ui::card(ui, Some(group[0].group), |ui| {
+                    ui.add_space(4.0);
+                    let columns = ((ui.available_width() / 210.0) as usize).max(1);
+                    let width = (ui.available_width() - 8.0 * (columns - 1) as f32) / columns as f32;
+                    for line in found.chunks(columns) {
+                        ui.horizontal(|ui| {
+                            for k in line {
+                                let one = ui.allocate_ui(vec2(width, size::ROW), |ui| tidy_ui::list_row(ui, Row { name: k.name, icon: Some(Glyph::Plus.into()), ..Default::default() }));
+                                if one.inner.clicked() {
+                                    picked = Some(*k);
+                                }
+                            }
                         });
-                    });
-                    ui.label(RichText::new("Decode the protocols in a capture. Click a result to see it on the graph.").color(theme::TEXT20()));
+                    }
+                    ui.add_space(4.0);
                 });
-                let (mut remove, mut changed, mut save, mut go) = (None, None, None, None);
-                let (rate, reference) = {
-                    let g = self.runner.shared.lock().unwrap();
-                    (g.capture.sample_rate as f64, g.capture.trigger.unwrap_or(g.capture.start))
-                };
-                for (i, a) in self.analysers.iter_mut().enumerate() {
-                    ui.add_space(8.0);
-                    ui.push_id(i, |ui| {
-                        card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&a.name).strong());
-                                let (count, errors) = {
-                                    let r = a.results();
-                                    (r.frames.len(), r.errors)
-                                };
-                                chip(ui, &format!("{count} results"), Note::Info);
-                                if errors > 0 {
-                                    chip(ui, &format!("{errors} with errors"), Note::Bad);
-                                }
-                                if a.busy() {
-                                    ui.spinner();
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("Remove").clicked() {
-                                        remove = Some(i);
-                                    }
-                                    if ui.add_enabled(count > 0, egui::Button::new("Export CSV…")).clicked() {
-                                        save = Some(i);
-                                    }
-                                    ui.checkbox(&mut a.on_graph, "Show on graph");
-                                    egui::ComboBox::from_id_salt("display").width(80.0).selected_text(a.display.label()).show_ui(ui, |ui| {
-                                        for d in Display::ALL {
-                                            ui.selectable_value(&mut a.display, d, d.label());
-                                        }
-                                    });
-                                });
-                            });
-                            if a.settings_ui(ui, &self.names) {
-                                changed = Some(i);
-                            }
-                            let r = a.results();
-                            if let Some(e) = &r.error {
-                                banner(ui, e, Note::Bad);
-                            }
-                            if r.skipped {
-                                banner(ui, "Decoding could not keep up with the capture: some of the signal was skipped.", Note::Warn);
-                            }
-                            ui.add_space(4.0);
-                            // at the end, it follows the newest results
-                            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).stick_to_bottom(!r.done).show_rows(ui, 18.0, r.frames.len(), |ui, rows| {
-                                for f in r.frames.range(rows.start..rows.end.min(r.frames.len())) {
-                                    if result_row(ui, f, a.display, rate, reference) {
-                                        go = Some((f.start, f.end()));
-                                    }
-                                }
-                            });
-                        });
-                    });
-                }
-                self.poll_export(ui.ctx());
-                if let Some(i) = changed {
-                    self.decode(i..i + 1);
-                }
-                if let Some(i) = save {
-                    self.export_results(i, rate, reference);
-                }
-                if let Some(i) = remove {
-                    self.analysers.remove(i);
-                }
-                if let Some((a, b)) = go {
-                    let (a, b) = (a as f64 / rate, b as f64 / rate);
-                    self.view_span = ((b - a) * 6.0).max(50.0 / rate);
-                    self.view_start = (a + b) / 2.0 - self.view_span / 2.0;
-                    self.follow_live = false;
-                    self.page = Page::Capture;
+            }
+            if none {
+                tidy_ui::note(ui, "There is no analyser with this name.");
+            }
+        });
+        if let Some(k) = picked {
+            self.add_analyser(k);
+        }
+    }
+
+    /// What analyser `i` found, as a table that fills the rest.
+    pub(super) fn results(&mut self, ui: &mut Ui, i: usize) {
+        let (rate, reference) = self.times();
+        let a = &self.analysers[i];
+        let r = a.results();
+        if let Some(e) = &r.error {
+            look::banner(ui, e, Tone::Error);
+            ui.add_space(4.0);
+        }
+        if r.skipped {
+            look::banner(ui, "Decoding could not keep up with the capture: some of the signal was skipped.", Tone::Warning);
+            ui.add_space(4.0);
+        }
+        let mut go = None;
+        look::well(ui, |ui| {
+            if r.frames.is_empty() {
+                let text = if !r.done { "Reading the signal" } else if self.runner.shared.lock().unwrap().capture.is_empty() { "Nothing captured yet." } else { "Nothing found. Check the channels and the settings." };
+                look::text(ui, text, Tone::Dim);
+                return;
+            }
+            let columns = Columns::of(ui.available_width());
+            columns.head(ui);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // at the end, it follows the newest results
+            egui::ScrollArea::vertical().id_salt(("results", i)).auto_shrink(false).stick_to_bottom(!r.done).show_rows(ui, 22.0, r.frames.len(), |ui, rows| {
+                for f in r.frames.range(rows.start..rows.end.min(r.frames.len())) {
+                    if columns.row(ui, f, a.display, rate, reference) {
+                        go = Some((f.start, f.end()));
+                    }
                 }
             });
         });
+        drop(r);
+        if let Some((from, to)) = go {
+            self.show_samples(from, to, rate);
+        }
+    }
+}
+
+/// Whether an analyser is one of those looked for.
+fn fits(k: &Kind, find: &str) -> bool {
+    let text = format!("{} {}", k.name, k.group).to_lowercase();
+    find.to_lowercase().split_whitespace().all(|w| text.contains(w))
+}
+
+/// How much an analyser found, for a list.
+pub(super) fn summary(r: &Results) -> String {
+    match (r.frames.len(), r.errors) {
+        (n, 0) => n.to_string(),
+        (n, e) => format!("{n}, {e} wrong"),
+    }
+}
+
+/// Where the columns of the results are.
+struct Columns {
+    length: Option<f32>,
+    kind: f32,
+    value: f32,
+}
+
+impl Columns {
+    fn of(width: f32) -> Self {
+        if width < 460.0 {
+            Self { length: None, kind: 104.0, value: 184.0 }
+        } else {
+            Self { length: Some(112.0), kind: 214.0, value: 340.0 }
+        }
+    }
+
+    fn head(&self, ui: &mut Ui) {
+        let t = Theme::of(ui.ctx());
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+        let names = [Some((6.0, "Time")), self.length.map(|x| (x, "Length")), Some((self.kind + 16.0, "What")), Some((self.value, "Value"))];
+        for (x, name) in names.into_iter().flatten() {
+            ui.painter().text(pos2(r.left() + x, r.center().y), Align2::LEFT_CENTER, name, semibold(size::SMALL), t.dim);
+        }
+    }
+
+    /// One result; true when clicked.
+    fn row(&self, ui: &mut Ui, f: &Frame, display: Display, rate: f64, reference: u64) -> bool {
+        let t = Theme::of(ui.ctx());
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 5.0, t.plate.gamma_multiply(0.6));
+            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let value = f.text(display);
+        let line = |x: f32, text: String, ink, to: f32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text, regular(size::BODY), ink);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((to - x).max(0.0));
+            let g = ui.fonts_mut(|f| f.layout_job(job));
+            ui.painter().galley(pos2(r.left() + x, r.center().y - g.size().y / 2.0), g, ink);
+        };
+        line(6.0, format::moment((f.start as f64 - reference as f64) / rate), t.dim, self.length.unwrap_or(self.kind) - 6.0);
+        if let Some(x) = self.length.filter(|_| f.end() > f.start) {
+            line(x, format::time((f.end() - f.start) as f64 / rate), t.dim, self.kind - 6.0);
+        }
+        ui.painter().circle_filled(pos2(r.left() + self.kind + 5.0, r.center().y), 3.5, ink::channel(&t, f.channel()));
+        line(self.kind + 16.0, f.kind().into(), t.text, self.value - 6.0);
+        line(self.value, value.to_string(), if f.error { t.error } else { t.text }, r.width() - 4.0);
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} {value}", f.kind())));
+        resp.clicked()
     }
 }
 
@@ -190,32 +309,14 @@ fn export(path: &Path, results: &Mutex<Results>, display: Display, names: &[Stri
 /// Height of the results strip above a waveform.
 pub(super) const STRIP: f32 = 17.0;
 
-/// One result; true when clicked.
-fn result_row(ui: &mut egui::Ui, f: &Frame, display: Display, rate: f64, reference: u64) -> bool {
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 3, theme::HOVER_BG());
-    }
-    let p = ui.painter();
-    let text = |x: f32, s: String, c: Color32| p.text(pos2(r.left() + x, r.center().y), Align2::LEFT_CENTER, s, FontId::proportional(13.0), c);
-    text(4.0, format::time((f.start as f64 - reference as f64) / rate), theme::TEXT20());
-    if f.end() > f.start {
-        text(100.0, format::time((f.end() - f.start) as f64 / rate), theme::TEXT30());
-    }
-    let q = Rect::from_center_size(pos2(r.left() + 196.0, r.center().y), egui::vec2(8.0, 8.0));
-    p.rect_filled(q, 2, theme::channel(f.channel()));
-    text(210.0, f.kind().into(), theme::TEXT20());
-    text(300.0, f.text(display), if f.error { theme::NEGATIVE() } else { theme::TEXT10() });
-    resp.clicked()
-}
-
 /// Draws the results on channel `ch` in `strip` (samples s0 to s1 are in view).
-pub(super) fn draw_frames(p: &egui::Painter, frames: &VecDeque<Frame>, display: Display, ch: usize, cap: &Capture, (s0, s1): (u64, u64), strip: Rect, to_x: &impl Fn(f64) -> f32) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_frames(p: &egui::Painter, t: &Theme, frames: &VecDeque<Frame>, display: Display, ch: usize, cap: &Capture, (s0, s1): (u64, u64), strip: Rect, to_x: &impl Fn(f64) -> f32) {
     let rate = cap.sample_rate as f64;
     let x = |s: u64| to_x(s as f64 / rate);
     // frames are in start order; some before the view may reach into it
     let mut i = frames.partition_point(|f| f.start < s0).saturating_sub(16);
-    let fill = theme::channel(ch);
+    let fill = ink::channel(t, ch);
     // samples, not the part of the view the capture covers
     let per_pixel = rate / (to_x(1.0) - to_x(0.0)).max(1e-6) as f64;
     while i < frames.len() && frames[i].start <= s1 {
@@ -225,7 +326,7 @@ pub(super) fn draw_frames(p: &egui::Painter, frames: &VecDeque<Frame>, display: 
             continue;
         }
         let (a, b) = (x(f.start), x(f.end()));
-        let fill = if f.error { theme::NEGATIVE() } else { fill };
+        let fill = if f.error { t.error } else { fill };
         if b - a < 4.0 {
             // too small for a label: a tick, and nothing more until the next pixel
             if b >= strip.left() {
@@ -237,7 +338,7 @@ pub(super) fn draw_frames(p: &egui::Painter, frames: &VecDeque<Frame>, display: 
                 let n = frames.partition_point(|f| f.start < until).saturating_sub(i);
                 if let Some(e) = frames.range(i..i + n).find(|f| f.error && f.channel() == ch) {
                     let a = x(e.start);
-                    p.rect_filled(Rect::from_min_max(pos2(a, strip.top()), pos2(a + 1.5, strip.bottom())), 0, theme::NEGATIVE());
+                    p.rect_filled(Rect::from_min_max(pos2(a, strip.top()), pos2(a + 1.5, strip.bottom())), 0, t.error);
                 }
                 i += n;
             }
@@ -249,7 +350,7 @@ pub(super) fn draw_frames(p: &egui::Painter, frames: &VecDeque<Frame>, display: 
         }
         p.rect_filled(r, 4, fill.gamma_multiply(0.28));
         p.rect_stroke(r, 4, egui::Stroke::new(1.0, fill), egui::StrokeKind::Inside);
-        let label = |t: &str| p.layout_no_wrap(t.into(), FontId::proportional(11.0), theme::TEXT0());
+        let label = |s: &str| p.layout_no_wrap(s.into(), regular(size::SMALL), t.text);
         let text = f.text(display);
         let mut g = label(&text);
         if let Some(short) = text.strip_prefix("0x").filter(|_| g.size().x + 6.0 > r.width()) {
@@ -257,9 +358,9 @@ pub(super) fn draw_frames(p: &egui::Painter, frames: &VecDeque<Frame>, display: 
         }
         // the label as it is, or cut off when the start of it still says something
         if g.size().x + 6.0 <= r.width() {
-            p.galley(r.center() - g.size() / 2.0, g, theme::TEXT0());
+            p.galley(r.center() - g.size() / 2.0, g, t.text);
         } else if r.width() > 26.0 {
-            p.with_clip_rect(r.shrink(3.0).intersect(p.clip_rect())).galley(pos2(r.left() + 4.0, r.center().y - g.size().y / 2.0), g, theme::TEXT0());
+            p.with_clip_rect(r.shrink(3.0).intersect(p.clip_rect())).galley(pos2(r.left() + 4.0, r.center().y - g.size().y / 2.0), g, t.text);
         }
     }
 }
